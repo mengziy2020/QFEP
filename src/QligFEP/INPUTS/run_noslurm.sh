@@ -55,7 +55,7 @@ temperature=${temperatures[$temp_idx]}
 seed="$[1 + $[RANDOM % 32767]]"
 
 ## define qdyn location
-qdyn=/bin/qdyn
+qdyn=/usr/bin/qdyn
 
 starttime=$(date +%s)
 starttime_readable=$(date)
@@ -106,7 +106,7 @@ if [ $index -lt 1 ]; then
 #EQ_FILES
 fi
 #RUN_FILES
-timeout 3m /bin/qfep < qfep.inp > qfep.out || [ $? -eq 124 ]
+timeout 3m /usr/bin/qfep < qfep.inp > qfep.out || [ $? -eq 124 ]
 done
 #CLEANUP
 
