@@ -68,7 +68,6 @@ class QligFEP:
         dr_force: float = 0.5,
         random_state: Optional[int] = 42,
         wath_ligand_only: bool = False,
-        protein_charge: Optional[int] = None,
     ):
         self.timestep = timestep
         self.lig1 = lig1
@@ -93,9 +92,9 @@ class QligFEP:
         self.pdb_fname = f"{self.lig1}_{self.lig2}.pdb"
         self.seeds = self.set_seeds(random_state)
         self.n_counter_ions = 0
-        # counter ion type to neutralized charge-changing perturbations (e.g., SOD or CLA)
         self.ion_type = None
-        self.protein_charge = protein_charge
+        self.counter_ion_qatom = None
+        self.counter_ion_vdw = None
 
         if self.system == "protein":
             # Get last atom and residue from complexfile!
@@ -321,13 +320,20 @@ class QligFEP:
         lig_size2 = int(lig_size2)
         lig_tot = lig_size1 + lig_size2
         exclude_residues = ["HOH", "LIG", "LID"]
-        if self.system == "water" and self.n_counter_ions > 0:
+        if self.n_counter_ions > 0:
             exclude_residues.append(self.ion_type)
         self.atomoffset = (
             read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
             .query("~residue_name.isin(@exclude_residues)")
             .shape[0]
         )
+
+        # Look up ion topology indices from the topology PDB
+        ion_topology_indices = []
+        if self.n_counter_ions > 0:
+            pdb_df = read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
+            ion_df = pdb_df[pdb_df["residue_name"] == self.ion_type]
+            ion_topology_indices = sorted(ion_df["atom_serial_number"].astype(int).tolist())
 
         with open(writedir + "/FEP1.fep", "w") as outfile:
             total_atoms = len(change_charges)
@@ -339,41 +345,58 @@ class QligFEP:
                 outfile.write(f"softcore_method {softcore_method}\n")
             outfile.write("\n")
 
-            # defining the atom order taken user given offset into account
+            # Q-atom index to topology atom index mapping
             outfile.write("[atoms]\n")
             for i in range(1, total_atoms + 1):
                 outfile.write(f"{str(i):5}{str(i + self.atomoffset):5}\n")
+            for idx, topo_idx in enumerate(ion_topology_indices):
+                q_idx = total_atoms + 1 + idx
+                outfile.write(f"{str(q_idx):5}{str(topo_idx):5}\n")
             outfile.write("\n\n")
 
             # changing charges
             outfile.write("[change_charges]\n")
-
             for line in change_charges:
                 outfile.write(f"{line[0]:<5}{line[1]:>10}{line[2]:>10}\n")
+            if self.n_counter_ions > 0:
+                ion_q = self.counter_ion_qatom
+                for idx in range(self.n_counter_ions):
+                    q_idx = total_atoms + 1 + idx
+                    outfile.write(f"{q_idx:<5}{ion_q['charge_s1']:>10}{ion_q['charge_s2']:>10}\n")
             outfile.write("\n\n")
 
-            # add the Q atomtypes
+            # Q atom types (VdW parameters)
             outfile.write("[atom_types]\n")
             for line in FEP_vdw:
                 outfile.write(line + "\n")
-
+            if self.n_counter_ions > 0:
+                outfile.write(self.counter_ion_vdw + "\n")
             outfile.write("DUM       0.0000    0.0000    0         0         0.0000    0.0000    1.0080")
             outfile.write("\n\n")
 
             outfile.write("[softcore]\n")
-            # ADD softcore
             for i in range(1, lig_size1 + 1):
                 outfile.write("{:<5}{:>10}{:>10}\n".format(str(i), "0", "20"))
-
             for i in range(1 + lig_size1, lig_tot + 1):
                 outfile.write("{:<5}{:>10}{:>10}\n".format(str(i), "20", "0"))
-
+            if self.n_counter_ions > 0:
+                ion_q = self.counter_ion_qatom
+                for idx in range(self.n_counter_ions):
+                    q_idx = total_atoms + 1 + idx
+                    outfile.write("{:<5}{:>10}{:>10}\n".format(
+                        str(q_idx), ion_q["softcore_s1"], ion_q["softcore_s2"]
+                    ))
             outfile.write("\n\n")
 
             # changing atom types
             outfile.write("[change_atoms]\n")
             for line in change_vdw:
                 outfile.write(f"{line[0]:<5}{line[1]:>10}{line[2]:>10}\n")
+            if self.n_counter_ions > 0:
+                ion_q = self.counter_ion_qatom
+                for idx in range(self.n_counter_ions):
+                    q_idx = total_atoms + 1 + idx
+                    outfile.write(f"{q_idx:<5}{ion_q['type_s1']:>10}{ion_q['type_s2']:>10}\n")
 
     def merge_pdbs(self, writedir):
         replacements = {}
@@ -417,15 +440,12 @@ class QligFEP:
                 outfile.write(line)
 
     def place_counter_ions(self, writedir: str) -> int:
-        """Place counter-ions in the combined PDB to neutralize charge differences.
+        """Place co-alchemical counter-ions as Q-atoms in the combined PDB.
 
-        Only applicable for water system when ligands have different formal charges.
-        Ions are placed on a sphere (radius = sphereradius - 11) centered on the
-        ligand COG to maximize separation via Coulomb minimization.
-
-        When protein_charge is provided (via setupFEP), the water leg is set up to
-        match the protein leg's total system charge so that electrostatic artifacts
-        from the charged sphere cancel in the ddG calculation.
+        Counter-ions are added to BOTH protein and water legs so the ion's
+        free energy contribution cancels in ddG.  Each ion is a Q-atom that
+        transitions between ghost (DUM, charge=0) and real (e.g. CHL, charge=-1)
+        states, keeping the total system charge constant across all lambda values.
 
         Args:
             writedir: Directory containing the combined PDB (inputfiles subdirectory).
@@ -434,7 +454,7 @@ class QligFEP:
             Number of counter-ions placed.
         """
         delta_q = self.charge_lig1 - self.charge_lig2
-        if delta_q == 0 or self.system != "water":
+        if delta_q == 0:
             return 0
 
         # Temporary: in the future let's have standard 2-letter code for ions and not
@@ -446,20 +466,57 @@ class QligFEP:
         }
         chloride = CHLORIDE_NAME.get(self.FF, "CLA")
 
-        if self.protein_charge is not None:
-            water_charge = self.charge_lig1 + self.charge_lig2
-            ions_charge = self.protein_charge - water_charge
-            n_ions = abs(ions_charge)
-            self.ion_type = chloride if ions_charge < 0 else "SOD"
-            logger.info(
-                f"Matching protein leg charge {self.protein_charge}: "
-                f"placing {n_ions} {self.ion_type} ion(s)"
-            )
+        n_ions = abs(delta_q)
+
+        # Choose state assignment that minimizes absolute system charge.
+        # Option A: ion real in state 1 → system charge = charge_lig2
+        # Option B: ion real in state 2 → system charge = charge_lig1
+        ion_real_in_state1 = abs(self.charge_lig2) <= abs(self.charge_lig1)
+
+        if ion_real_in_state1:
+            ion_real_charge = (self.charge_lig2 - self.charge_lig1) / n_ions
         else:
-            n_ions = abs(delta_q)
-            self.ion_type = chloride if delta_q > 0 else "SOD"
+            ion_real_charge = (self.charge_lig1 - self.charge_lig2) / n_ions
+
+        # Ion species: negative real charge → chloride, positive → sodium
+        if ion_real_charge < 0:
+            self.ion_type = chloride
+        else:
+            self.ion_type = "SOD"
+        ion_real_charge = round(ion_real_charge)  # always ±1 for integer formal charges
+
+        if ion_real_in_state1:
+            ion_charge_s1 = float(ion_real_charge)
+            ion_charge_s2 = 0.0
+            ion_type_s1 = self.ion_type
+            ion_type_s2 = "DUM"
+            ion_sc_s1 = "0"
+            ion_sc_s2 = "20"
+        else:
+            ion_charge_s1 = 0.0
+            ion_charge_s2 = float(ion_real_charge)
+            ion_type_s1 = "DUM"
+            ion_type_s2 = self.ion_type
+            ion_sc_s1 = "20"
+            ion_sc_s2 = "0"
 
         self.n_counter_ions = n_ions
+        self.counter_ion_qatom = {
+            "charge_s1": ion_charge_s1,
+            "charge_s2": ion_charge_s2,
+            "type_s1": ion_type_s1,
+            "type_s2": ion_type_s2,
+            "softcore_s1": ion_sc_s1,
+            "softcore_s2": ion_sc_s2,
+        }
+
+        # Read the ion's VdW parameters from the FF parameter file
+        self.counter_ion_vdw = self._read_ion_vdw_from_ff()
+
+        logger.info(
+            f"Placing {n_ions} co-alchemical {self.ion_type} ion(s) "
+            f"({ion_type_s1} -> {ion_type_s2})"
+        )
 
         cog = np.array(COG(self.lig1 + ".pdb"))
         ion_radius = int(self.sphereradius) - 11
@@ -492,6 +549,32 @@ class QligFEP:
                 outfile.write(line)
 
         return n_ions
+
+    def _read_ion_vdw_from_ff(self) -> str:
+        """Read the counter-ion's VdW parameters from the FF prm file.
+
+        Returns:
+            Formatted VdW line for the FEP [atom_types] section.
+        """
+        in_atom_types = False
+        with open(self.prm_file) as f:
+            for line in f:
+                if line.strip() == "[atom_types]":
+                    in_atom_types = True
+                    continue
+                if in_atom_types and line.startswith("["):
+                    break
+                if in_atom_types:
+                    parts = line.split()
+                    if parts and parts[0] == self.ion_type:
+                        return (
+                            f"{parts[0]:10}{parts[1]:10}{parts[3]:10}"
+                            f"{str(0):10}{str(0):10}"
+                            f"{parts[4]:10}{parts[5]:10}{parts[6]:10}"
+                        )
+        raise ValueError(
+            f"Could not find VdW parameters for {self.ion_type} in {self.prm_file}"
+        )
 
     def write_water_pdb(self, writedir):
         header = self.sphereradius + ".0 SPHERE\n"

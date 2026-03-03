@@ -148,18 +148,18 @@ class TestMinimizeCoulombOnSphere:
         np.testing.assert_array_equal(xyz1, xyz2)
 
 
-class TestPlaceCounterIonsWithProteinCharge:
-    """Tests for place_counter_ions() protein_charge logic.
+class TestPlaceCounterIonsCoAlchemical:
+    """Tests for co-alchemical counter-ion placement.
 
-    Uses a real QligFEP instance with Tyk2 tutorial data to test the charge
-    calculation and ion type selection when protein_charge is provided.
+    Uses a real QligFEP instance with Tyk2 tutorial data to test that
+    counter-ions are placed as Q-atoms in both protein and water legs.
     """
 
     TUTORIAL_DIR = Path(__file__).parents[2] / "tutorials" / "Tyk2" / "setupFEP"
     LIG1 = "ejm_31"
     LIG2 = "ejm_42"
 
-    def _make_qligfep(self, tmp_path, system="water", protein_charge=None):
+    def _make_qligfep(self, tmp_path, system="water"):
         """Create a QligFEP instance in tmp_path with real tutorial ligand files."""
         from QligFEP.qligfep import QligFEP
 
@@ -182,7 +182,6 @@ class TestPlaceCounterIonsWithProteinCharge:
                 system=system,
                 cluster="TETRA",
                 sphereradius="25",
-                protein_charge=protein_charge,
             )
         finally:
             os.chdir(original_cwd)
@@ -214,70 +213,78 @@ class TestPlaceCounterIonsWithProteinCharge:
         finally:
             os.chdir(original_cwd)
 
-    def test_protein_charge_positive_places_sod(self, tmp_path):
-        """protein_charge=8, lig1=0, lig2=0 (same charge) -> 0 ions (delta_q=0)."""
-        run = self._make_qligfep(tmp_path, protein_charge=8)
+    def test_same_charge_no_ions(self, tmp_path):
+        """lig1=0, lig2=0 (same charge) -> 0 ions."""
+        run = self._make_qligfep(tmp_path)
         inputdir = self._prepare_inputdir(run, tmp_path)
-        # Both Tyk2 ligands are neutral (charge=0), so delta_q=0 -> no ions regardless of protein_charge
         n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
         assert n_ions == 0
 
-    def test_protein_charge_sets_ion_count(self, tmp_path):
-        """With protein_charge set, n_ions = abs(protein_charge - water_charge)."""
-        run = self._make_qligfep(tmp_path, protein_charge=8)
+    def test_neutral_to_positive_places_chloride(self, tmp_path):
+        """lig1=0, lig2=+1: 1 CHL ion, ghost in state 1, real in state 2."""
+        run = self._make_qligfep(tmp_path)
         inputdir = self._prepare_inputdir(run, tmp_path)
 
-        # Simulate a charge-changing perturbation: override charge_lig2 to +1
-        run.charge_lig2 = 1
+        run.charge_lig2 = 1  # simulate charge-changing perturbation
         n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
-        # water_charge = charge_lig1 + charge_lig2 = 0 + 1 = 1
-        # ions_charge = 8 - 1 = 7 -> 7 SOD ions
-        assert n_ions == 7
-        assert run.ion_type == "SOD"
 
-    def test_protein_charge_negative_places_chloride(self, tmp_path):
-        """protein_charge=-2, lig1=0, lig2=+1 -> 3 CHL ions (AMBER14sb)."""
-        run = self._make_qligfep(tmp_path, protein_charge=-2)
-        inputdir = self._prepare_inputdir(run, tmp_path)
-
-        run.charge_lig2 = 1
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
-        # water_charge = 0 + 1 = 1; ions_charge = -2 - 1 = -3 -> 3 chloride
-        assert n_ions == 3
-        assert run.ion_type == "CHL"
-
-    def test_protein_charge_with_negative_lig(self, tmp_path):
-        """protein_charge=8, lig1=0, lig2=-1 -> 9 SOD ions."""
-        run = self._make_qligfep(tmp_path, protein_charge=8)
-        inputdir = self._prepare_inputdir(run, tmp_path)
-
-        run.charge_lig2 = -1
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
-        # water_charge = 0 + (-1) = -1; ions_charge = 8 - (-1) = 9 -> 9 SOD
-        assert n_ions == 9
-        assert run.ion_type == "SOD"
-
-    def test_no_protein_charge_falls_back_to_delta_q(self, tmp_path):
-        """Without protein_charge (standalone), use abs(delta_q) as before."""
-        run = self._make_qligfep(tmp_path, protein_charge=None)
-        inputdir = self._prepare_inputdir(run, tmp_path)
-
-        run.charge_lig2 = 1
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
-        # delta_q = charge_lig1 - charge_lig2 = 0 - 1 = -1
-        # ion_type = chloride if delta_q > 0 else "SOD" -> SOD
         assert n_ions == 1
-        assert run.ion_type == "SOD"
+        assert run.ion_type == "CHL"
+        assert run.counter_ion_qatom["charge_s1"] == 0.0
+        assert run.counter_ion_qatom["charge_s2"] == -1.0
+        assert run.counter_ion_qatom["type_s1"] == "DUM"
+        assert run.counter_ion_qatom["type_s2"] == "CHL"
 
-    def test_protein_system_returns_zero(self, tmp_path):
-        """Counter-ions are only placed in water system."""
-        # For protein system we need a protein.pdb file
+    def test_positive_to_neutral_places_chloride(self, tmp_path):
+        """lig1=+1, lig2=0: 1 CHL ion, real in state 1, ghost in state 2."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_inputdir(run, tmp_path)
+
+        run.charge_lig1 = 1  # simulate charge-changing perturbation
+        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
+
+        assert n_ions == 1
+        assert run.ion_type == "CHL"
+        assert run.counter_ion_qatom["charge_s1"] == -1.0
+        assert run.counter_ion_qatom["charge_s2"] == 0.0
+        assert run.counter_ion_qatom["type_s1"] == "CHL"
+        assert run.counter_ion_qatom["type_s2"] == "DUM"
+
+    def test_protein_system_also_gets_ions(self, tmp_path):
+        """Counter-ions are placed in both protein and water legs."""
         src_pdb = self.TUTORIAL_DIR / "ejm_31.pdb"
         shutil.copy(src_pdb, tmp_path / "protein.pdb")
 
-        run = self._make_qligfep(tmp_path, system="protein", protein_charge=8)
+        run = self._make_qligfep(tmp_path, system="protein")
         inputdir = self._prepare_inputdir(run, tmp_path)
 
         run.charge_lig2 = 1
         n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
-        assert n_ions == 0
+        assert n_ions == 1
+        assert run.ion_type == "CHL"
+
+    def test_negative_to_neutral_places_sodium(self, tmp_path):
+        """lig1=-1, lig2=0: 1 SOD ion, real in state 1, ghost in state 2."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_inputdir(run, tmp_path)
+
+        run.charge_lig1 = -1  # simulate negative-charged ligand
+        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
+
+        assert n_ions == 1
+        assert run.ion_type == "SOD"
+        assert run.counter_ion_qatom["charge_s1"] == 1.0
+        assert run.counter_ion_qatom["charge_s2"] == 0.0
+        assert run.counter_ion_qatom["type_s1"] == "SOD"
+        assert run.counter_ion_qatom["type_s2"] == "DUM"
+
+    def test_vdw_params_read_from_ff(self, tmp_path):
+        """Ion VdW parameters are read from the FF parameter file."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_inputdir(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_place_counter_ions(run, inputdir, tmp_path)
+
+        assert run.counter_ion_vdw is not None
+        assert "CHL" in run.counter_ion_vdw

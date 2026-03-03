@@ -45,8 +45,6 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
             "wath_ligand_only": args.wath_ligand_only,
             "softcore_method": args.softcore_method,
         }
-        if args.protein_charge is not None:
-            param_dict["protein_charge"] = args.protein_charge
     else:
         param_dict = {}
     param_dict.update(kwargs)
@@ -71,9 +69,6 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
                 command_str += f" --{k}".replace("_", "-")
         elif k == "dr_force":
             command_str += f" --{k} {v}".replace("dr_force", "distance_restraint_force")
-        elif k == "protein_charge":
-            if v is not None:
-                command_str += f" -pq {v}"
         elif k == "softcore_method":
             if v != "standard":
                 command_str += f" --softcore-method {v}"
@@ -104,10 +99,8 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
     logger.debug("Writing PDB files")
     run.merge_pdbs(inputdir)
 
-    # Place counter-ions for charge-changing perturbations (water system only)
+    # Place co-alchemical counter-ions for charge-changing perturbations
     n_ions = run.place_counter_ions(inputdir)
-    if n_ions > 0:
-        logger.info(f"Placed {n_ions} {run.ion_type} counter-ion(s) for charge-changing perturbation")
 
     run.write_water_pdb(inputdir)
 
