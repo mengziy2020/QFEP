@@ -430,3 +430,160 @@ class TestSelectCounterWater:
         n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
         assert n_ions == 1
         assert run.ion_type == "CHL"
+
+
+class TestFEPFileWithCounterWater:
+    """Tests for FEP file output with counter-water Q-atoms."""
+
+    TUTORIAL_DIR = Path(__file__).parents[2] / "tutorials" / "Tyk2" / "setupFEP"
+    LIG1 = "ejm_31"
+    LIG2 = "ejm_42"
+
+    def _setup_fep(self, tmp_path, charge_lig1=0, charge_lig2=0):
+        """Set up QligFEP, create inputdir with top_p.pdb, and run through to FEP file."""
+        from QligFEP.qligfep import QligFEP
+
+        for lig in (self.LIG1, self.LIG2):
+            for ext in (".lib", ".prm", ".pdb"):
+                src = self.TUTORIAL_DIR / f"{lig}{ext}"
+                if src.exists():
+                    shutil.copy(src, tmp_path / f"{lig}{ext}")
+
+        original_cwd = os.getcwd()
+        os.chdir(tmp_path)
+        try:
+            run = QligFEP(
+                lig1=self.LIG1, lig2=self.LIG2,
+                FF="AMBER14sb", system="water",
+                cluster="TETRA", sphereradius="25",
+            )
+            writedir = run.makedir()
+            inputdir = writedir + "/inputfiles"
+            a = run.read_files()
+            change_charges = a[1][0]
+            change_vdw = a[1][1]
+            lig_size1, lig_size2 = a[2][0], a[2][1]
+            run.change_lib(a[0][1], inputdir)
+            FEP_vdw = run.change_prm(a[0][1], inputdir)
+            run.merge_pdbs(inputdir)
+
+            # Create synthetic top_p.pdb with waters
+            waters = [
+                (14.0, 0.0, 0.0),
+                (13.0, 3.0, 0.0),
+                (18.0, 0.0, 0.0),
+            ]
+            _make_top_pdb(
+                lig_center=(0.0, 0.0, 0.0),
+                waters=waters,
+                path=Path(inputdir) / "top_p.pdb",
+            )
+
+            # Set charges and select counter-water
+            run.charge_lig1 = charge_lig1
+            run.charge_lig2 = charge_lig2
+            run.select_counter_water(inputdir)
+
+            # Write FEP file
+            run.write_FEP_file(
+                change_charges, change_vdw, FEP_vdw,
+                inputdir, lig_size1, lig_size2,
+            )
+
+            fep_text = (Path(inputdir) / "FEP1.fep").read_text()
+            return run, fep_text
+        finally:
+            os.chdir(original_cwd)
+
+    def _parse_fep_section(self, fep_text, section_name):
+        """Extract lines from a FEP file section."""
+        lines = fep_text.split("\n")
+        in_section = False
+        result = []
+        for line in lines:
+            if line.strip() == f"[{section_name}]":
+                in_section = True
+                continue
+            if in_section:
+                if line.startswith("[") or line.startswith("!"):
+                    break
+                stripped = line.strip()
+                if stripped:
+                    result.append(stripped)
+        return result
+
+    def test_fep_atoms_section_has_counter_water(self, tmp_path):
+        """[atoms] section includes 3 Q-atom entries for counter-water."""
+        run, fep_text = self._setup_fep(tmp_path, charge_lig2=1)
+        atoms_lines = self._parse_fep_section(fep_text, "atoms")
+
+        # Last 3 entries should be the counter-water topology indices
+        cw = run.counter_water_atoms[0]
+        total_lig_atoms = len(atoms_lines) - 3
+        for i, topo_idx in enumerate(cw["topology_indices"]):
+            q_idx = total_lig_atoms + 1 + i
+            parts = atoms_lines[total_lig_atoms + i].split()
+            assert int(parts[0]) == q_idx
+            assert int(parts[1]) == topo_idx
+
+    def test_fep_change_charges_has_counter_water(self, tmp_path):
+        """[change_charges] section includes water-to-ion charges."""
+        run, fep_text = self._setup_fep(tmp_path, charge_lig2=1)
+        charges_lines = self._parse_fep_section(fep_text, "change_charges")
+
+        # Last 3 lines should be counter-water charges
+        cw = run.counter_water_atoms[0]
+        for i, qatom in enumerate(cw["qatoms"]):
+            line = charges_lines[-(3 - i)]
+            parts = line.split()
+            assert float(parts[1]) == pytest.approx(qatom["charge_s1"], abs=0.001)
+            assert float(parts[2]) == pytest.approx(qatom["charge_s2"], abs=0.001)
+
+    def test_fep_atom_types_has_water_and_ion_vdw(self, tmp_path):
+        """[atom_types] section includes OW, HW, CHL, and DUM VdW lines."""
+        _, fep_text = self._setup_fep(tmp_path, charge_lig2=1)
+        types_lines = self._parse_fep_section(fep_text, "atom_types")
+
+        type_names = [line.split()[0] for line in types_lines]
+        assert "DUM" in type_names
+        assert "CHL" in type_names
+        assert "OW" in type_names
+
+    def test_fep_softcore_counter_water_all_zero(self, tmp_path):
+        """[softcore] section has 0/0 for all counter-water Q-atoms."""
+        run, fep_text = self._setup_fep(tmp_path, charge_lig2=1)
+        sc_lines = self._parse_fep_section(fep_text, "softcore")
+
+        # Last 3 lines should be counter-water softcore (all 0)
+        for line in sc_lines[-3:]:
+            parts = line.split()
+            assert parts[1] == "0"
+            assert parts[2] == "0"
+
+    def test_fep_change_atoms_has_counter_water(self, tmp_path):
+        """[change_atoms] section includes OW->CHL, HW->DUM entries."""
+        _, fep_text = self._setup_fep(tmp_path, charge_lig2=1)
+        atoms_lines = self._parse_fep_section(fep_text, "change_atoms")
+
+        # Last 3 lines should be counter-water type changes
+        o_parts = atoms_lines[-3].split()
+        assert o_parts[1] == "OW"
+        assert o_parts[2] == "CHL"
+
+        h1_parts = atoms_lines[-2].split()
+        assert h1_parts[1] == "HW"
+        assert h1_parts[2] == "DUM"
+
+        h2_parts = atoms_lines[-1].split()
+        assert h2_parts[1] == "HW"
+        assert h2_parts[2] == "DUM"
+
+    def test_no_charge_change_no_counter_water_in_fep(self, tmp_path):
+        """Same-charge perturbation has no counter-water entries in FEP file."""
+        _, fep_text = self._setup_fep(tmp_path, charge_lig1=0, charge_lig2=0)
+        atoms_lines = self._parse_fep_section(fep_text, "atoms")
+        types_lines = self._parse_fep_section(fep_text, "atom_types")
+
+        type_names = [line.split()[0] for line in types_lines]
+        assert "CHL" not in type_names
+        assert "OW" not in type_names

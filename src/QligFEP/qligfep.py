@@ -338,20 +338,17 @@ class QligFEP:
         lig_size2 = int(lig_size2)
         lig_tot = lig_size1 + lig_size2
         exclude_residues = ["HOH", "LIG", "LID"]
-        if self.n_counter_ions > 0:
-            exclude_residues.append(self.ion_type)
         self.atomoffset = (
             read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
             .query("~residue_name.isin(@exclude_residues)")
             .shape[0]
         )
 
-        # Look up ion topology indices from the topology PDB
-        ion_topology_indices = []
-        if self.n_counter_ions > 0:
-            pdb_df = read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
-            ion_df = pdb_df[pdb_df["residue_name"] == self.ion_type]
-            ion_topology_indices = sorted(ion_df["atom_serial_number"].astype(int).tolist())
+        # Collect all counter-water topology indices (3 per counter-water)
+        cw_topo_indices = []
+        if self.counter_water_atoms:
+            for cw in self.counter_water_atoms:
+                cw_topo_indices.extend(cw["topology_indices"])
 
         with open(writedir + "/FEP1.fep", "w") as outfile:
             total_atoms = len(change_charges)
@@ -367,7 +364,7 @@ class QligFEP:
             outfile.write("[atoms]\n")
             for i in range(1, total_atoms + 1):
                 outfile.write(f"{str(i):5}{str(i + self.atomoffset):5}\n")
-            for idx, topo_idx in enumerate(ion_topology_indices):
+            for idx, topo_idx in enumerate(cw_topo_indices):
                 q_idx = total_atoms + 1 + idx
                 outfile.write(f"{str(q_idx):5}{str(topo_idx):5}\n")
             outfile.write("\n\n")
@@ -376,19 +373,21 @@ class QligFEP:
             outfile.write("[change_charges]\n")
             for line in change_charges:
                 outfile.write(f"{line[0]:<5}{line[1]:>10}{line[2]:>10}\n")
-            if self.n_counter_ions > 0:
-                ion_q = self.counter_ion_qatom
-                for idx in range(self.n_counter_ions):
-                    q_idx = total_atoms + 1 + idx
-                    outfile.write(f"{q_idx:<5}{ion_q['charge_s1']:>10}{ion_q['charge_s2']:>10}\n")
+            if self.counter_water_atoms:
+                q_idx = total_atoms
+                for cw in self.counter_water_atoms:
+                    for qatom in cw["qatoms"]:
+                        q_idx += 1
+                        outfile.write(f"{q_idx:<5}{qatom['charge_s1']:>10}{qatom['charge_s2']:>10}\n")
             outfile.write("\n\n")
 
             # Q atom types (VdW parameters)
             outfile.write("[atom_types]\n")
             for line in FEP_vdw:
                 outfile.write(line + "\n")
-            if self.n_counter_ions > 0:
-                outfile.write(self.counter_ion_vdw + "\n")
+            if self.counter_ion_vdw:
+                for vdw_line in self.counter_ion_vdw:
+                    outfile.write(vdw_line + "\n")
             outfile.write("DUM       0.0000    0.0000    0         0         0.0000    0.0000    1.0080")
             outfile.write("\n\n")
 
@@ -397,24 +396,26 @@ class QligFEP:
                 outfile.write("{:<5}{:>10}{:>10}\n".format(str(i), "0", "20"))
             for i in range(1 + lig_size1, lig_tot + 1):
                 outfile.write("{:<5}{:>10}{:>10}\n".format(str(i), "20", "0"))
-            if self.n_counter_ions > 0:
-                ion_q = self.counter_ion_qatom
-                for idx in range(self.n_counter_ions):
-                    q_idx = total_atoms + 1 + idx
-                    outfile.write("{:<5}{:>10}{:>10}\n".format(
-                        str(q_idx), ion_q["softcore_s1"], ion_q["softcore_s2"]
-                    ))
+            if self.counter_water_atoms:
+                q_idx = total_atoms
+                for cw in self.counter_water_atoms:
+                    for qatom in cw["qatoms"]:
+                        q_idx += 1
+                        outfile.write("{:<5}{:>10}{:>10}\n".format(
+                            str(q_idx), qatom["softcore_s1"], qatom["softcore_s2"]
+                        ))
             outfile.write("\n\n")
 
             # changing atom types
             outfile.write("[change_atoms]\n")
             for line in change_vdw:
                 outfile.write(f"{line[0]:<5}{line[1]:>10}{line[2]:>10}\n")
-            if self.n_counter_ions > 0:
-                ion_q = self.counter_ion_qatom
-                for idx in range(self.n_counter_ions):
-                    q_idx = total_atoms + 1 + idx
-                    outfile.write(f"{q_idx:<5}{ion_q['type_s1']:>10}{ion_q['type_s2']:>10}\n")
+            if self.counter_water_atoms:
+                q_idx = total_atoms
+                for cw in self.counter_water_atoms:
+                    for qatom in cw["qatoms"]:
+                        q_idx += 1
+                        outfile.write(f"{q_idx:<5}{qatom['type_s1']:>10}{qatom['type_s2']:>10}\n")
 
     def merge_pdbs(self, writedir):
         replacements = {}
