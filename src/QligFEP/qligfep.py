@@ -11,7 +11,7 @@ import pandas as pd
 from sklearn.neighbors import NearestNeighbors
 
 from .CLI.utils import handle_cysbonds
-from .counter_ions import minimize_coulomb_on_sphere
+
 from .functions import COG, kT, overlapping_pairs, sigmoid
 from .IO import get_force_field_paths, qprep_error_check, replace, run_qprep
 from .logger import logger
@@ -39,7 +39,6 @@ from .templates import (
 from .templates.sections import (
     format_distance_restraints,
     format_sequence_restraint,
-    format_wall_restraints,
     format_water_restraint,
 )
 
@@ -110,7 +109,6 @@ class QligFEP:
         self.seeds = self.set_seeds(random_state)
         self.n_counter_ions = 0
         self.ion_type = None
-        self.counter_ion_qatom = None
         self.counter_ion_vdw = None
         self.counter_water_atoms = None
 
