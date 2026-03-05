@@ -9,9 +9,7 @@ from typing import Optional
 from QligFEP import __version__
 
 from ..logger import logger, setup_logger
-from ..pdb_utils import read_pdb_to_dataframe
 from ..qligfep import QligFEP
-from ..templates.sections import format_wall_restraints
 from .parser_base import parse_arguments
 
 
@@ -98,10 +96,6 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
     FEP_vdw = run.change_prm(changes_for_prmfiles, inputdir)
     logger.debug("Writing PDB files")
     run.merge_pdbs(inputdir)
-
-    # Place co-alchemical counter-ions for charge-changing perturbations
-    n_ions = run.place_counter_ions(inputdir)
-
     run.write_water_pdb(inputdir)
 
     logger.debug("Getting the lambdas")
@@ -115,6 +109,10 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
     logger.debug("Writing the QPREP files & running qprep")
     run.write_qprep(inputdir)
     run.qprep(inputdir)
+
+    # Select counter-waters for charge-changing perturbations (after qprep)
+    run.select_counter_water(inputdir)
+
     logger.debug("Writing FEP files")
     run.write_FEP_file(
         change_charges, change_vdw, FEP_vdw, inputdir, lig_size1, lig_size2,
@@ -122,21 +120,9 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
     )
     overlapping_atoms = run.set_restraints(writedir, args.restraint_method, strict_check=True)
 
-    # Build wall restraints for counter-ions (after qprep so top_p.pdb exists)
-    wall_restraints_str = ""
-    if run.n_counter_ions > 0:
-        pdb_df = read_pdb_to_dataframe(Path(inputdir) / "top_p.pdb")
-        ion_df = pdb_df[pdb_df["residue_name"] == run.ion_type]
-        first_ion = int(ion_df["atom_serial_number"].min())
-        last_ion = int(ion_df["atom_serial_number"].max())
-        wall_radius = int(run.sphereradius) - 5
-        wall_restraints_str = format_wall_restraints(first_ion, last_ion, wall_radius, force=1.0)
-        logger.debug(f"Wall restraints for ions: atoms {first_ion}-{last_ion}, radius {wall_radius}")
-
-    # Handling the correct offset here
     logger.debug("Writing the MD files")
     file_list = run.write_md_files(
-        lambdas, inputdir, lig_size1, lig_size2, overlapping_atoms, wall_restraints=wall_restraints_str
+        lambdas, inputdir, lig_size1, lig_size2, overlapping_atoms
     )
     run.write_runfile(inputdir, file_list)
     logger.debug(f"Generated files: {file_list}")

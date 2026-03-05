@@ -834,6 +834,20 @@ class QligFEP:
 
         return distance_restraints, sequence_restraints
 
+    def _format_counter_water_restraint(self) -> str:
+        """Format sequence restraint lines for counter-water oxygen atoms.
+
+        Returns:
+            Formatted sequence restraint string (may be multi-line), or empty.
+        """
+        if not self.counter_water_atoms:
+            return ""
+        lines = []
+        for cw in self.counter_water_atoms:
+            o_idx = cw["topology_indices"][0]
+            lines.append(format_sequence_restraint(o_idx, o_idx, force=1.0))
+        return "\n".join(lines)
+
     def write_md_files(
         self,
         lambdas: list[str],
@@ -841,7 +855,6 @@ class QligFEP:
         lig_size1: int,
         lig_size2: int,
         overlapping_atoms: list,
-        wall_restraints: str = "",
     ) -> list[list[str]]:
         """Write equilibration and production MD input files using templates module.
 
@@ -851,7 +864,6 @@ class QligFEP:
             lig_size1: Number of atoms in ligand 1
             lig_size2: Number of atoms in ligand 2
             overlapping_atoms: List of [atom1, atom2] pairs for distance restraints
-            wall_restraints: Pre-formatted wall restraints for counter-ions
 
         Returns:
             List of three file lists: [eq_files + md_start, forward_lambda_files, reverse_lambda_files]
@@ -859,6 +871,9 @@ class QligFEP:
         file_list1 = []  # eq files + initial md file
         file_list2 = []  # forward lambda files
         file_list3 = []  # reverse lambda files
+
+        # Counter-water position restraint (appended to sequence restraints)
+        cw_restraint = self._format_counter_water_restraint()
 
         # Determine equilibration lambdas based on start mode
         if self.start == "0.5":
@@ -875,6 +890,8 @@ class QligFEP:
             dr_str, seq_str = self._format_restraints_for_eq(
                 overlapping_atoms, lig_size1, lig_size2, eq_config, self.dr_force
             )
+            if cw_restraint:
+                seq_str = f"{seq_str}\n{cw_restraint}" if seq_str else cw_restraint
 
             restart_file = f"eq{i}.re" if i > 0 else None
 
@@ -887,7 +904,6 @@ class QligFEP:
                 restart_file=restart_file,
                 distance_restraints=dr_str,
                 sequence_restraints=seq_str,
-                wall_restraints=wall_restraints,
                 is_eq1=(i == 0),
             )
 
@@ -906,15 +922,17 @@ class QligFEP:
             )
         else:  # protein
             prod_seq_str = ""
+        if cw_restraint:
+            prod_seq_str = f"{prod_seq_str}\n{cw_restraint}" if prod_seq_str else cw_restraint
 
         # Write production files based on start mode
         if self.start == "0.5":
             file_list1, file_list2, file_list3 = self._write_production_05(
-                lambdas, writedir, prod_config, prod_dr_str, prod_seq_str, file_list1, wall_restraints
+                lambdas, writedir, prod_config, prod_dr_str, prod_seq_str, file_list1
             )
         else:
             file_list1, file_list2, file_list3 = self._write_production_1(
-                lambdas, writedir, prod_config, prod_dr_str, prod_seq_str, file_list1, wall_restraints
+                lambdas, writedir, prod_config, prod_dr_str, prod_seq_str, file_list1
             )
 
         return [file_list1, file_list2, file_list3]
@@ -927,7 +945,6 @@ class QligFEP:
         dr_str: str,
         seq_str: str,
         file_list1: list[str],
-        wall_str: str = "",
     ) -> tuple[list[str], list[str], list[str]]:
         """Write production MD files for start=0.5 mode.
 
@@ -962,7 +979,6 @@ class QligFEP:
             energy_file="md_0500_0500.en",
             distance_restraints=dr_str,
             sequence_restraints=seq_str,
-            wall_restraints=wall_str,
         )
         filepath = Path(writedir) / "md_0500_0500.inp"
         filepath.write_text(content)
@@ -992,7 +1008,6 @@ class QligFEP:
                     energy_file=f"{filename}.en",
                     distance_restraints=dr_str,
                     sequence_restraints=seq_str,
-                    wall_restraints=wall_str,
                 )
                 filepath = Path(writedir) / f"{filename}.inp"
                 filepath.write_text(content)
@@ -1014,7 +1029,6 @@ class QligFEP:
         dr_str: str,
         seq_str: str,
         file_list1: list[str],
-        wall_str: str = "",
     ) -> tuple[list[str], list[str], list[str]]:
         """Write production MD files for start=0.0/1 mode.
 
@@ -1035,7 +1049,6 @@ class QligFEP:
             energy_file="md_1000_0000.en",
             distance_restraints=dr_str,
             sequence_restraints=seq_str,
-            wall_restraints=wall_str,
         )
         filepath = Path(writedir) / "md_1000_0000.inp"
         filepath.write_text(content)
@@ -1064,7 +1077,6 @@ class QligFEP:
                 energy_file=f"{filename}.en",
                 distance_restraints=dr_str,
                 sequence_restraints=seq_str,
-                wall_restraints=wall_str,
             )
             filepath = Path(writedir) / f"{filename}.inp"
             filepath.write_text(content)
