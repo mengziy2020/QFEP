@@ -22,6 +22,7 @@ class QprepFEPParameters:
     solvent: str  # Solvent specification (e.g., "1 HOH" or "4 water.pdb")
     cysbonds: str = ""  # Cysbond lines (empty string if none)
     solvate: bool = True  # Whether to solvate (False for vacuum)
+    extra_libs: list[str] | None = None  # Additional library files to load
 
 
 @dataclass
@@ -50,6 +51,11 @@ def render_qprep_fep_input(params: QprepFEPParameters) -> str:
         f"rl {params.ff_lib}",
         f"rl {params.lig1_lib}",
         f"rl {params.lig2_lib}",
+    ]
+    if params.extra_libs:
+        for lib in params.extra_libs:
+            lines.append(f"rl {lib}")
+    lines += [
         f"rprm {params.ligand_prm}",
         "! TO DO Change if protein system is used",
         f"rp {params.ligand_pdb}",

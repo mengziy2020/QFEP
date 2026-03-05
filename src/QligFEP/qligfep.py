@@ -59,6 +59,9 @@ CHLORIDE_NAME = {
     "CHARMM36": "CLA",
 }
 
+# Residue name for counter-water (must NOT be HOH, which qprep treats as solvent)
+COUNTER_WATER_RESNAME = "CWT"
+
 
 class QligFEP:
     """
@@ -335,7 +338,7 @@ class QligFEP:
         lig_size1 = int(lig_size1)
         lig_size2 = int(lig_size2)
         lig_tot = lig_size1 + lig_size2
-        exclude_residues = ["HOH", "LIG", "LID"]
+        exclude_residues = ["HOH", "LIG", "LID", COUNTER_WATER_RESNAME]
         self.atomoffset = (
             read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
             .query("~residue_name.isin(@exclude_residues)")
@@ -565,9 +568,13 @@ class QligFEP:
                 o_pos = lig_cog + rotated * target_dist
             positions.append(o_pos)
 
+        # Write CWT library file (water without solvent flag, so qprep treats it as solute)
+        self._write_counter_water_lib(writedir, water_o, water_h)
+
         # Append counter-water atoms to the merged PDB
         last_serial = int(pdb_df["atom_serial_number"].max())
         last_resseq = int(pdb_df["residue_seq_number"].max())
+        resname = COUNTER_WATER_RESNAME
 
         self.counter_water_atoms = []
         with open(pdb_path, "a") as f:
@@ -581,15 +588,15 @@ class QligFEP:
                 h1_pos, h2_pos = self._tip3p_hydrogen_positions(o_pos, placement_dir)
 
                 f.write(pdb_parse_out([
-                    "ATOM  ", o_serial, "O", " ", "HOH", " ", resseq, " ",
+                    "ATOM  ", o_serial, "O", " ", resname, " ", resseq, " ",
                     o_pos[0], o_pos[1], o_pos[2], 1.00, 0.00, " O", "  ",
                 ]) + "\n")
                 f.write(pdb_parse_out([
-                    "ATOM  ", h1_serial, "H1", " ", "HOH", " ", resseq, " ",
+                    "ATOM  ", h1_serial, "H1", " ", resname, " ", resseq, " ",
                     h1_pos[0], h1_pos[1], h1_pos[2], 1.00, 0.00, " H", "  ",
                 ]) + "\n")
                 f.write(pdb_parse_out([
-                    "ATOM  ", h2_serial, "H2", " ", "HOH", " ", resseq, " ",
+                    "ATOM  ", h2_serial, "H2", " ", resname, " ", resseq, " ",
                     h2_pos[0], h2_pos[1], h2_pos[2], 1.00, 0.00, " H", "  ",
                 ]) + "\n")
 
@@ -607,6 +614,68 @@ class QligFEP:
         )
 
         return n_ions
+
+    def update_counter_water_indices(self, writedir: str) -> None:
+        """Update counter-water topology indices from top_p.pdb after qprep.
+
+        Qprep renumbers atoms sequentially, so the PDB serial numbers we stored
+        from the merged PDB may not match. This reads top_p.pdb and finds the
+        CWT residue atoms to get the actual topology indices.
+
+        Args:
+            writedir: Directory containing top_p.pdb (inputfiles subdirectory).
+        """
+        if not self.counter_water_atoms:
+            return
+
+        pdb_df = read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
+        cwt_df = pdb_df[pdb_df["residue_name"] == COUNTER_WATER_RESNAME]
+
+        if len(cwt_df) == 0:
+            raise ValueError(
+                f"No {COUNTER_WATER_RESNAME} residues found in top_p.pdb after qprep. "
+                "Check that cwt.lib is loaded in qprep.inp."
+            )
+
+        # Group by residue sequence number, map to counter_water_atoms entries
+        cwt_resseqs = sorted(cwt_df["residue_seq_number"].unique())
+        if len(cwt_resseqs) != len(self.counter_water_atoms):
+            raise ValueError(
+                f"Expected {len(self.counter_water_atoms)} CWT residues in top_p.pdb, "
+                f"found {len(cwt_resseqs)}"
+            )
+
+        for i, resseq in enumerate(cwt_resseqs):
+            res_atoms = cwt_df[cwt_df["residue_seq_number"] == resseq].sort_values(
+                "atom_serial_number"
+            )
+            topo_indices = res_atoms["atom_serial_number"].astype(int).tolist()
+            self.counter_water_atoms[i]["topology_indices"] = topo_indices
+
+    def _write_counter_water_lib(self, writedir, water_o_type, water_h_type):
+        """Write a Q library file for the counter-water residue.
+
+        The CWT residue is identical to HOH (TIP3P water) but without the
+        'solvent 1' flag, so qprep treats it as a solute atom.
+
+        Args:
+            writedir: Directory to write the lib file.
+            water_o_type: FF-specific oxygen atom type (e.g. "OW", "OT").
+            water_h_type: FF-specific hydrogen atom type (e.g. "HW", "HT").
+        """
+        lib_content = (
+            f"{{{COUNTER_WATER_RESNAME}}}  !Counter-water for co-alchemical ion swap\n"
+            f"    [atoms]\n"
+            f"         1 O       {water_o_type}         {TIP3P_CHARGE_O:.4f}\n"
+            f"         2 H1      {water_h_type}          {TIP3P_CHARGE_H:.4f}\n"
+            f"         3 H2      {water_h_type}          {TIP3P_CHARGE_H:.4f}\n"
+            f"    [bonds]\n"
+            f"       O    H1\n"
+            f"       O    H2\n"
+            f"       H1   H2\n"
+        )
+        lib_path = Path(writedir) / "cwt.lib"
+        lib_path.write_text(lib_content)
 
     @staticmethod
     def _tip3p_hydrogen_positions(o_pos, direction):
@@ -1426,6 +1495,10 @@ class QligFEP:
             if new_cysbond_str:
                 cysbond_str = new_cysbond_str
 
+        extra_libs = []
+        if self.counter_water_atoms:
+            extra_libs.append("cwt.lib")
+
         params = QprepFEPParameters(
             ff_lib=self.lib_file,
             lig1_lib=self.lig1 + ".lib",
@@ -1438,6 +1511,7 @@ class QligFEP:
             solvent=solvent,
             cysbonds=cysbond_str,
             solvate=solvate,
+            extra_libs=extra_libs or None,
         )
 
         content = render_qprep_fep_input(params)

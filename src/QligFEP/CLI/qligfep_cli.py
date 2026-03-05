@@ -114,6 +114,9 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
     run.write_qprep(inputdir)
     run.qprep(inputdir)
 
+    # Update counter-water topology indices from qprep's renumbered top_p.pdb
+    run.update_counter_water_indices(inputdir)
+
     logger.debug("Writing FEP files")
     run.write_FEP_file(
         change_charges, change_vdw, FEP_vdw, inputdir, lig_size1, lig_size2,

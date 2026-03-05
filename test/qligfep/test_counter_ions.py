@@ -311,9 +311,10 @@ class TestPlaceCounterWater:
         # 3 atoms added per counter-water
         assert n_atoms_after == n_atoms_before + 3
 
-        # Last 3 atoms should be HOH
+        # Last 3 atoms should be CWT (counter-water, not HOH which qprep treats as solvent)
+        from QligFEP.qligfep import COUNTER_WATER_RESNAME
         last_3 = pdb_after.tail(3)
-        assert all(last_3["residue_name"] == "HOH")
+        assert all(last_3["residue_name"] == COUNTER_WATER_RESNAME)
 
     def test_topology_indices_are_sequential(self, tmp_path):
         """Topology indices continue sequentially after existing atoms."""
@@ -631,3 +632,127 @@ class TestFEPFileWithCounterWater:
         type_names = [line.split()[0] for line in types_lines]
         assert "CHL" not in type_names
         assert "OW" not in type_names
+
+
+class TestCounterWaterIntegration:
+    """Integration test: full qligfep setup with charge-changing perturbation.
+
+    Runs through merge_pdbs → place_counter_water → write_qprep → qprep →
+    write_FEP_file and verifies that counter-water topology indices are valid
+    solute atoms (≤ nat_solute).
+    """
+
+    CMET_DIR = Path(__file__).parents[2] / "tutorials" / "cmet_charge_test"
+    # CHEMBL3402744_300 is neutral (charge=0), CHEMBL3402741_400 is charged (+1)
+    LIG1 = "CHEMBL3402744_300"
+    LIG2 = "CHEMBL3402741_400"
+
+    @pytest.fixture
+    def fep_dir(self, tmp_path):
+        """Set up and run the full FEP pipeline for a charge-changing perturbation."""
+        from QligFEP.qligfep import QligFEP
+
+        # Copy ligand files
+        for lig in (self.LIG1, self.LIG2):
+            for ext in (".lib", ".prm", ".pdb", ".sdf"):
+                src = self.CMET_DIR / f"{lig}{ext}"
+                if src.exists():
+                    shutil.copy(src, tmp_path / f"{lig}{ext}")
+
+        # Copy protein and water files
+        shutil.copy(self.CMET_DIR / "protein.pdb", tmp_path / "protein.pdb")
+        shutil.copy(self.CMET_DIR / "water.pdb", tmp_path / "water.pdb")
+
+        original_cwd = os.getcwd()
+        os.chdir(tmp_path)
+        try:
+            run = QligFEP(
+                lig1=self.LIG1, lig2=self.LIG2,
+                FF="AMBER14sb", system="protein",
+                cluster="TETRA", sphereradius="25",
+            )
+            writedir = run.makedir()
+            inputdir = writedir + "/inputfiles"
+            a = run.read_files()
+            change_charges = a[1][0]
+            change_vdw = a[1][1]
+            lig_size1, lig_size2 = a[2][0], a[2][1]
+            run.change_lib(a[0][1], inputdir)
+            FEP_vdw = run.change_prm(a[0][1], inputdir)
+            run.merge_pdbs(inputdir)
+            run.write_water_pdb(inputdir)
+
+            run.avoid_water_protein_clashes(
+                inputdir, header=f"{run.sphereradius}.0 SPHERE",
+            )
+
+            run.place_counter_water(inputdir)
+            run.write_qprep(inputdir)
+            run.qprep(inputdir)
+            run.update_counter_water_indices(inputdir)
+
+            run.write_FEP_file(
+                change_charges, change_vdw, FEP_vdw,
+                inputdir, lig_size1, lig_size2,
+                softcore_method="gapsys",
+            )
+
+            yield run, inputdir
+        finally:
+            os.chdir(original_cwd)
+
+    @pytest.mark.slow
+    def test_counter_water_indices_within_solute(self, fep_dir):
+        """Counter-water topology indices must be ≤ nat_solute."""
+        from QligFEP.pdb_utils import read_pdb_to_dataframe
+
+        run, inputdir = fep_dir
+        assert run.counter_water_atoms is not None
+        assert len(run.counter_water_atoms) == 1
+
+        # Read top_p.pdb to count solute atoms (non-HOH)
+        pdb_df = read_pdb_to_dataframe(Path(inputdir) / "top_p.pdb")
+        solute_df = pdb_df[pdb_df["residue_name"] != "HOH"]
+        nat_solute = len(solute_df)
+
+        # All counter-water topology indices must be valid solute atoms
+        for cw in run.counter_water_atoms:
+            for topo_idx in cw["topology_indices"]:
+                assert topo_idx <= nat_solute, (
+                    f"Topology index {topo_idx} exceeds nat_solute={nat_solute}"
+                )
+
+    @pytest.mark.slow
+    def test_cwt_lib_loaded_by_qprep(self, fep_dir):
+        """qprep.inp loads cwt.lib for the counter-water residue."""
+        _, inputdir = fep_dir
+        qprep_content = (Path(inputdir) / "qprep.inp").read_text()
+        assert "rl cwt.lib" in qprep_content
+
+    @pytest.mark.slow
+    def test_fep_file_valid_atom_mapping(self, fep_dir):
+        """FEP file [atoms] section maps counter-water to valid topology indices."""
+        run, inputdir = fep_dir
+        fep_text = (Path(inputdir) / "FEP1.fep").read_text()
+
+        # Parse [atoms] section
+        lines = fep_text.split("\n")
+        in_atoms = False
+        atom_mappings = []
+        for line in lines:
+            if line.strip() == "[atoms]":
+                in_atoms = True
+                continue
+            if in_atoms:
+                if line.startswith("[") or line.startswith("!"):
+                    break
+                stripped = line.strip()
+                if stripped:
+                    parts = stripped.split()
+                    atom_mappings.append((int(parts[0]), int(parts[1])))
+
+        # Last 3 entries should be counter-water
+        cw_indices = run.counter_water_atoms[0]["topology_indices"]
+        last_3 = atom_mappings[-3:]
+        for (q_idx, topo_idx), expected_topo in zip(last_3, cw_indices):
+            assert topo_idx == expected_topo
