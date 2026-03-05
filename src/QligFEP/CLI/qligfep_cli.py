@@ -106,12 +106,13 @@ def main(args: Optional[argparse.Namespace] = None, **kwargs) -> None:
         inputdir, header=f"{run.sphereradius}.0 SPHERE", save_removed=(args.log in ["trace", "debug"])
     )
 
+    # Place counter-waters for charge-changing perturbations (before qprep,
+    # so they become solute atoms in the topology)
+    run.place_counter_water(inputdir)
+
     logger.debug("Writing the QPREP files & running qprep")
     run.write_qprep(inputdir)
     run.qprep(inputdir)
-
-    # Select counter-waters for charge-changing perturbations (after qprep)
-    run.select_counter_water(inputdir)
 
     logger.debug("Writing FEP files")
     run.write_FEP_file(

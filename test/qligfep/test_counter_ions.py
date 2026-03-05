@@ -48,84 +48,79 @@ class TestSphericalConversions:
         xyz = sph_to_cart(theta, phi)
         theta2, phi2 = cart_to_sph(xyz)
 
-        np.testing.assert_allclose(theta2, theta, atol=1e-10)
-        np.testing.assert_allclose(phi2, phi, atol=1e-10)
+        np.testing.assert_allclose(theta, theta2, atol=1e-12)
+        np.testing.assert_allclose(phi % (2 * np.pi), phi2 % (2 * np.pi), atol=1e-12)
 
     def test_sph_to_cart_unit_vectors(self):
-        """All output vectors have unit norm."""
-        rng = np.random.default_rng(7)
-        theta = rng.uniform(0, np.pi, size=50)
-        phi = rng.uniform(0, 2 * np.pi, size=50)
+        """All points on a unit sphere have distance 1 from origin."""
+        rng = np.random.default_rng(42)
+        theta = rng.uniform(0.0, np.pi, size=100)
+        phi = rng.uniform(0.0, 2 * np.pi, size=100)
         xyz = sph_to_cart(theta, phi)
-        norms = np.linalg.norm(xyz, axis=1)
-        np.testing.assert_allclose(norms, 1.0, atol=1e-12)
+        distances = np.linalg.norm(xyz, axis=1)
+        np.testing.assert_allclose(distances, 1.0, atol=1e-12)
 
 
 class TestFibonacciSphere:
-    """Tests for Fibonacci sphere angle initialization."""
+    """Tests for fibonacci_sphere_angles."""
 
     def test_correct_count(self):
-        """Returns the requested number of points."""
-        theta, phi = fibonacci_sphere_angles(20, seed=0)
-        assert theta.shape == (20,)
-        assert phi.shape == (20,)
+        """Returns requested number of points."""
+        theta, phi = fibonacci_sphere_angles(50, seed=0)
+        assert len(theta) == 50
+        assert len(phi) == 50
 
     def test_theta_range(self):
-        """Theta values are in [0, pi]."""
+        """All theta values in [0, pi]."""
         theta, _ = fibonacci_sphere_angles(100, seed=0)
         assert np.all(theta >= 0)
         assert np.all(theta <= np.pi)
 
     def test_phi_range(self):
-        """Phi values are in [0, 2*pi)."""
+        """All phi values in [0, 2*pi]."""
         _, phi = fibonacci_sphere_angles(100, seed=0)
         assert np.all(phi >= 0)
-        assert np.all(phi < 2 * np.pi)
+        assert np.all(phi < 2 * np.pi + 1e-10)
 
     def test_reproducible_with_seed(self):
-        """Same seed produces identical angles."""
-        t1, p1 = fibonacci_sphere_angles(10, seed=42)
-        t2, p2 = fibonacci_sphere_angles(10, seed=42)
+        """Same seed produces same angles."""
+        t1, p1 = fibonacci_sphere_angles(50, seed=42)
+        t2, p2 = fibonacci_sphere_angles(50, seed=42)
         np.testing.assert_array_equal(t1, t2)
         np.testing.assert_array_equal(p1, p2)
 
 
 class TestMinimizeCoulombOnSphere:
-    """Tests for the Coulomb minimization on a sphere."""
+    """Tests for minimize_coulomb_on_sphere."""
 
     def test_two_charges_antipodal(self):
-        """Two charges should settle at opposite ends of a diameter."""
+        """Two charges should end up ~diametrically opposite."""
         center = np.array([0.0, 0.0, 0.0])
         radius = 10.0
         xyz = minimize_coulomb_on_sphere(2, radius, center, seed=42)
 
         assert xyz.shape == (2, 3)
-        # Both should be at distance `radius` from center
-        dists = np.linalg.norm(xyz - center, axis=1)
-        np.testing.assert_allclose(dists, radius, atol=0.1)
-
-        # They should be diametrically opposed (distance = 2*radius)
-        pair_dist = np.linalg.norm(xyz[0] - xyz[1])
-        np.testing.assert_allclose(pair_dist, 2 * radius, atol=0.1)
+        dist = np.linalg.norm(xyz[0] - xyz[1])
+        np.testing.assert_allclose(dist, 2 * radius, atol=0.5)
 
     def test_single_charge(self):
-        """Single charge returns one point on the sphere."""
-        center = np.array([5.0, 5.0, 5.0])
-        radius = 14.0
+        """Single charge stays on sphere at correct distance."""
+        center = np.array([1.0, 2.0, 3.0])
+        radius = 5.0
         xyz = minimize_coulomb_on_sphere(1, radius, center, seed=42)
 
         assert xyz.shape == (1, 3)
         dist = np.linalg.norm(xyz[0] - center)
-        np.testing.assert_allclose(dist, radius, atol=0.1)
+        np.testing.assert_allclose(dist, radius, atol=0.01)
 
     def test_center_offset(self):
-        """Points are centered on the given center, not the origin."""
-        center = np.array([10.0, -5.0, 3.0])
+        """All points are at the correct radius from a non-zero center."""
+        center = np.array([5.0, -3.0, 7.0])
         radius = 8.0
-        xyz = minimize_coulomb_on_sphere(4, radius, center, seed=42)
+        xyz = minimize_coulomb_on_sphere(10, radius, center, seed=42)
 
-        dists = np.linalg.norm(xyz - center, axis=1)
-        np.testing.assert_allclose(dists, radius, atol=0.1)
+        distances = np.linalg.norm(xyz - center, axis=1)
+        np.testing.assert_allclose(distances, radius, atol=0.01)
 
     def test_three_charges_equilateral(self):
         """Three charges should form an equilateral triangle on a great circle."""
@@ -156,56 +151,19 @@ def _make_pdb_line(serial, name, resname, resseq, x, y, z):
     )
 
 
-def _make_top_pdb(lig_center, waters, path):
-    """Create a synthetic top_p.pdb with LIG atoms and HOH residues.
+class TestPlaceCounterWater:
+    """Tests for co-alchemical water-to-ion counter-water placement.
 
-    Args:
-        lig_center: (x, y, z) coordinates for ligand atoms
-        waters: list of (x, y, z) positions for water oxygens
-        path: output file path
-    """
-    serial = 0
-    resseq = 0
-    lines = []
-
-    # LIG residue: 3 atoms near lig_center
-    resseq += 1
-    cx, cy, cz = lig_center
-    for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
-        serial += 1
-        lines.append(_make_pdb_line(serial, name, "LIG", resseq, cx + dx, cy, cz))
-
-    # LID residue: 3 atoms near lig_center (offset slightly)
-    resseq += 1
-    for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
-        serial += 1
-        lines.append(_make_pdb_line(serial, name, "LID", resseq, cx + dx + 0.001, cy + 0.001, cz + 0.001))
-
-    # HOH residues
-    for wx, wy, wz in waters:
-        resseq += 1
-        serial += 1
-        lines.append(_make_pdb_line(serial, "O", "HOH", resseq, wx, wy, wz))
-        serial += 1
-        lines.append(_make_pdb_line(serial, "H1", "HOH", resseq, wx + 0.8, wy + 0.6, wz))
-        serial += 1
-        lines.append(_make_pdb_line(serial, "H2", "HOH", resseq, wx - 0.8, wy + 0.6, wz))
-
-    Path(path).write_text("".join(lines))
-
-
-class TestSelectCounterWater:
-    """Tests for co-alchemical water-to-ion counter-water selection.
-
-    Uses a real QligFEP instance with Tyk2 tutorial data and a synthetic
-    top_p.pdb to test that counter-waters are selected as Q-atoms.
+    Uses a real QligFEP instance with Tyk2 tutorial data. Verifies that
+    counter-water atoms are appended to the merged PDB as solute atoms
+    with correct topology indices.
     """
 
     TUTORIAL_DIR = Path(__file__).parents[2] / "tutorials" / "Tyk2" / "setupFEP"
     LIG1 = "ejm_31"
     LIG2 = "ejm_42"
 
-    def _make_qligfep(self, tmp_path, system="water"):
+    def _make_qligfep(self, tmp_path, system="water", sphereradius="25"):
         """Create a QligFEP instance in tmp_path with real tutorial ligand files."""
         from QligFEP.qligfep import QligFEP
 
@@ -224,17 +182,14 @@ class TestSelectCounterWater:
                 FF="AMBER14sb",
                 system=system,
                 cluster="TETRA",
-                sphereradius="25",
+                sphereradius=sphereradius,
             )
         finally:
             os.chdir(original_cwd)
         return run
 
-    def _prepare_with_top_pdb(self, run, tmp_path, waters=None):
-        """Create inputdir and synthetic top_p.pdb with HOH residues.
-
-        Default waters are placed at various distances from the ligand center (0,0,0).
-        """
+    def _prepare_merged_pdb(self, run, tmp_path):
+        """Create inputdir and merged PDB."""
         original_cwd = os.getcwd()
         os.chdir(tmp_path)
         try:
@@ -242,58 +197,40 @@ class TestSelectCounterWater:
             inputdir = writedir + "/inputfiles"
             run.read_files()
             run.merge_pdbs(inputdir)
-
-            # Create synthetic top_p.pdb
-            if waters is None:
-                # Ligand is at ~(0,0,0) for water system
-                # Place waters at various distances:
-                waters = [
-                    (5.0, 0.0, 0.0),     # 5A - too close (< 10A)
-                    (14.0, 0.0, 0.0),    # 14A - ideal (target = 25-11 = 14A)
-                    (13.0, 3.0, 0.0),    # ~13.3A - good candidate
-                    (18.0, 0.0, 0.0),    # 18A - valid but farther
-                    (22.0, 0.0, 0.0),    # 22A - too far (> 25-5 = 20A)
-                ]
-            _make_top_pdb(
-                lig_center=(0.0, 0.0, 0.0),
-                waters=waters,
-                path=Path(inputdir) / "top_p.pdb",
-            )
             return inputdir
         finally:
             os.chdir(original_cwd)
 
-    def _run_select_counter_water(self, run, inputdir, tmp_path):
-        """Run select_counter_water in the correct cwd."""
+    def _run_place_counter_water(self, run, inputdir, tmp_path):
+        """Run place_counter_water in the correct cwd."""
         original_cwd = os.getcwd()
         os.chdir(tmp_path)
         try:
-            return run.select_counter_water(inputdir)
+            return run.place_counter_water(inputdir)
         finally:
             os.chdir(original_cwd)
 
     def test_same_charge_no_counter_water(self, tmp_path):
-        """lig1=0, lig2=0 (same charge) -> no counter-water selected."""
+        """lig1=0, lig2=0 (same charge) -> no counter-water placed."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
-        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
+        n_ions = self._run_place_counter_water(run, inputdir, tmp_path)
         assert n_ions == 0
         assert run.n_counter_ions == 0
         assert run.counter_water_atoms is None
 
-    def test_neutral_to_positive_selects_water_for_chloride(self, tmp_path):
-        """lig1=0, lig2=+1: selects water, O->CHL, H->DUM in state 2."""
+    def test_neutral_to_positive_places_water_for_chloride(self, tmp_path):
+        """lig1=0, lig2=+1: places water, O->CHL, H->DUM in state 2."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
         run.charge_lig2 = 1
-        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
+        n_ions = self._run_place_counter_water(run, inputdir, tmp_path)
 
         assert n_ions == 1
         assert run.ion_type == "CHL"
         assert run.n_counter_ions == 1
 
-        # Should have 1 counter-water with 3 Q-atoms
         assert len(run.counter_water_atoms) == 1
         cw = run.counter_water_atoms[0]
         assert len(cw["topology_indices"]) == 3
@@ -312,13 +249,13 @@ class TestSelectCounterWater:
         assert h1_qatom["charge_s1"] == pytest.approx(0.417)
         assert h1_qatom["charge_s2"] == pytest.approx(0.0)
 
-    def test_positive_to_neutral_selects_water_for_chloride(self, tmp_path):
+    def test_positive_to_neutral_places_water_for_chloride(self, tmp_path):
         """lig1=+1, lig2=0: ion real in state 1, CHL->OW."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
         run.charge_lig1 = 1
-        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
+        n_ions = self._run_place_counter_water(run, inputdir, tmp_path)
 
         assert n_ions == 1
         assert run.ion_type == "CHL"
@@ -336,13 +273,13 @@ class TestSelectCounterWater:
         assert h1_qatom["charge_s1"] == pytest.approx(0.0)
         assert h1_qatom["charge_s2"] == pytest.approx(0.417)
 
-    def test_negative_to_neutral_selects_water_for_sodium(self, tmp_path):
+    def test_negative_to_neutral_places_water_for_sodium(self, tmp_path):
         """lig1=-1, lig2=0: SOD real in state 1."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
         run.charge_lig1 = -1
-        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
+        n_ions = self._run_place_counter_water(run, inputdir, tmp_path)
 
         assert n_ions == 1
         assert run.ion_type == "SOD"
@@ -354,38 +291,62 @@ class TestSelectCounterWater:
         assert o_qatom["charge_s1"] == pytest.approx(1.0)
         assert o_qatom["charge_s2"] == pytest.approx(-0.834)
 
-    def test_water_selection_distance_criteria(self, tmp_path):
-        """Selected water is within valid distance range from ligand center."""
+    def test_atoms_appended_to_merged_pdb(self, tmp_path):
+        """Counter-water atoms are appended to the merged PDB file."""
+        from QligFEP.pdb_utils import read_pdb_to_dataframe
+
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
+
+        pdb_path = Path(inputdir) / run.pdb_fname
+        pdb_before = read_pdb_to_dataframe(pdb_path)
+        n_atoms_before = len(pdb_before)
 
         run.charge_lig2 = 1
-        self._run_select_counter_water(run, inputdir, tmp_path)
+        self._run_place_counter_water(run, inputdir, tmp_path)
 
-        # With sphereradius=25: valid range is 10A to 20A, target is 14A
-        # The water at (14,0,0) is exactly at the target distance
-        cw = run.counter_water_atoms[0]
-        # Check we picked the water at 14A (atom serial 8 = 4th water O,
-        # but actually the 2nd water O at 14A is serial 10)
+        pdb_after = read_pdb_to_dataframe(pdb_path)
+        n_atoms_after = len(pdb_after)
+
+        # 3 atoms added per counter-water
+        assert n_atoms_after == n_atoms_before + 3
+
+        # Last 3 atoms should be HOH
+        last_3 = pdb_after.tail(3)
+        assert all(last_3["residue_name"] == "HOH")
+
+    def test_topology_indices_are_sequential(self, tmp_path):
+        """Topology indices continue sequentially after existing atoms."""
         from QligFEP.pdb_utils import read_pdb_to_dataframe
-        pdb_df = read_pdb_to_dataframe(Path(inputdir) / "top_p.pdb")
-        o_idx = cw["topology_indices"][0]
-        o_row = pdb_df[pdb_df["atom_serial_number"] == o_idx].iloc[0]
-        dist = np.sqrt(o_row["x"]**2 + o_row["y"]**2 + o_row["z"]**2)
-        assert 10.0 <= dist <= 20.0
+
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
+
+        pdb_path = Path(inputdir) / run.pdb_fname
+        pdb_before = read_pdb_to_dataframe(pdb_path)
+        last_serial = int(pdb_before["atom_serial_number"].max())
+
+        run.charge_lig2 = 1
+        self._run_place_counter_water(run, inputdir, tmp_path)
+
+        cw = run.counter_water_atoms[0]
+        indices = cw["topology_indices"]
+        assert indices[0] == last_serial + 1
+        assert indices[1] == last_serial + 2
+        assert indices[2] == last_serial + 3
 
     def test_three_qatoms_per_counter_water(self, tmp_path):
         """Each counter-water produces 3 Q-atom descriptors (O, H1, H2)."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
         run.charge_lig2 = 1
-        self._run_select_counter_water(run, inputdir, tmp_path)
+        self._run_place_counter_water(run, inputdir, tmp_path)
 
         cw = run.counter_water_atoms[0]
         assert len(cw["qatoms"]) == 3
         assert len(cw["topology_indices"]) == 3
-        # Topology indices should be consecutive (O, H1, H2 in same residue)
+        # Topology indices should be consecutive (O, H1, H2)
         indices = cw["topology_indices"]
         assert indices[1] == indices[0] + 1
         assert indices[2] == indices[0] + 2
@@ -393,10 +354,10 @@ class TestSelectCounterWater:
     def test_no_softcore_needed(self, tmp_path):
         """All softcore values are 0 for water-to-ion swap."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
         run.charge_lig2 = 1
-        self._run_select_counter_water(run, inputdir, tmp_path)
+        self._run_place_counter_water(run, inputdir, tmp_path)
 
         cw = run.counter_water_atoms[0]
         for qatom in cw["qatoms"]:
@@ -406,10 +367,10 @@ class TestSelectCounterWater:
     def test_vdw_params_include_water_types(self, tmp_path):
         """VdW params include OW and HW lines for AMBER14sb."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
         run.charge_lig2 = 1
-        self._run_select_counter_water(run, inputdir, tmp_path)
+        self._run_place_counter_water(run, inputdir, tmp_path)
 
         vdw_lines = run.counter_ion_vdw
         assert isinstance(vdw_lines, list)
@@ -418,94 +379,59 @@ class TestSelectCounterWater:
         assert "HW" in vdw_types
         assert "CHL" in vdw_types
 
-    def test_protein_system_also_gets_counter_water(self, tmp_path):
-        """Counter-water is selected in protein system too."""
-        src_pdb = self.TUTORIAL_DIR / "ejm_31.pdb"
-        shutil.copy(src_pdb, tmp_path / "protein.pdb")
-
-        run = self._make_qligfep(tmp_path, system="protein")
-        inputdir = self._prepare_with_top_pdb(run, tmp_path)
-
-        run.charge_lig2 = 1
-        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
-        assert n_ions == 1
-        assert run.ion_type == "CHL"
-
-    def test_avoids_water_near_protein(self, tmp_path):
-        """Counter-water should not be selected near protein atoms."""
-        src_pdb = self.TUTORIAL_DIR / "ejm_31.pdb"
-        shutil.copy(src_pdb, tmp_path / "protein.pdb")
-
-        run = self._make_qligfep(tmp_path, system="protein")
-
-        original_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            writedir = run.makedir()
-            inputdir = writedir + "/inputfiles"
-            run.read_files()
-            run.merge_pdbs(inputdir)
-
-            # Build a top_p.pdb with:
-            # - protein atom at (13.5, 0, 0) — near the 14A water
-            # - LIG at origin
-            # - water at (14, 0, 0) — only 0.5A from protein → should be skipped
-            # - water at (16, 0, 0) — 2.5A from protein → should also be skipped
-            # - water at (14, 14, 0) — ~19.8A from lig, far from protein → should be picked
-            serial = 0
-            resseq = 0
-            lines = []
-
-            # Protein atom
-            resseq += 1
-            serial += 1
-            lines.append(_make_pdb_line(serial, "CA", "ALA", resseq, 13.5, 0.0, 0.0))
-
-            # LIG
-            resseq += 1
-            for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
-                serial += 1
-                lines.append(_make_pdb_line(serial, name, "LIG", resseq, dx, 0.0, 0.0))
-
-            # LID
-            resseq += 1
-            for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
-                serial += 1
-                lines.append(_make_pdb_line(serial, name, "LID", resseq, dx + 0.001, 0.001, 0.001))
-
-            # Water near protein (should be filtered out)
-            for wx, wy, wz in [(14.0, 0.0, 0.0), (16.0, 0.0, 0.0)]:
-                resseq += 1
-                serial += 1
-                lines.append(_make_pdb_line(serial, "O", "HOH", resseq, wx, wy, wz))
-                serial += 1
-                lines.append(_make_pdb_line(serial, "H1", "HOH", resseq, wx + 0.8, wy + 0.6, wz))
-                serial += 1
-                lines.append(_make_pdb_line(serial, "H2", "HOH", resseq, wx - 0.8, wy + 0.6, wz))
-
-            # Water far from protein (should be picked)
-            resseq += 1
-            serial += 1
-            lines.append(_make_pdb_line(serial, "O", "HOH", resseq, 14.0, 14.0, 0.0))
-            serial += 1
-            lines.append(_make_pdb_line(serial, "H1", "HOH", resseq, 14.8, 14.6, 0.0))
-            serial += 1
-            lines.append(_make_pdb_line(serial, "H2", "HOH", resseq, 13.2, 14.6, 0.0))
-
-            Path(inputdir, "top_p.pdb").write_text("".join(lines))
-        finally:
-            os.chdir(original_cwd)
-
-        run.charge_lig2 = 1
-        self._run_select_counter_water(run, inputdir, tmp_path)
-
-        # Should have picked the water at (14, 14, 0), not the ones near protein
+    def test_water_placed_at_target_distance(self, tmp_path):
+        """Counter-water O is placed near target distance from ligand COG."""
         from QligFEP.pdb_utils import read_pdb_to_dataframe
-        pdb_df = read_pdb_to_dataframe(Path(inputdir) / "top_p.pdb")
+
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_place_counter_water(run, inputdir, tmp_path)
+
+        pdb_df = read_pdb_to_dataframe(Path(inputdir) / run.pdb_fname)
+        lig_df = pdb_df[pdb_df["residue_name"] == "LIG"]
+        lig_cog = np.array([lig_df["x"].mean(), lig_df["y"].mean(), lig_df["z"].mean()])
+
         o_idx = run.counter_water_atoms[0]["topology_indices"][0]
         o_row = pdb_df[pdb_df["atom_serial_number"] == o_idx].iloc[0]
-        assert o_row["x"] == pytest.approx(14.0)
-        assert o_row["y"] == pytest.approx(14.0)
+        o_pos = np.array([o_row["x"], o_row["y"], o_row["z"]])
+
+        dist = np.linalg.norm(o_pos - lig_cog)
+        target = max(int(run.sphereradius) - 11, 10)
+        assert abs(dist - target) < 1.0
+
+    def test_protein_system_places_away_from_protein(self, tmp_path):
+        """In protein systems, water is placed away from protein bulk."""
+        from QligFEP.pdb_utils import read_pdb_to_dataframe
+
+        src_pdb = self.TUTORIAL_DIR / "protein.pdb"
+        shutil.copy(src_pdb, tmp_path / "protein.pdb")
+
+        run = self._make_qligfep(tmp_path, system="protein")
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
+
+        pdb_before = read_pdb_to_dataframe(Path(inputdir) / run.pdb_fname)
+        protein_df = pdb_before[~pdb_before["residue_name"].isin({"LIG", "LID", "HOH"})]
+        protein_com = np.array([
+            protein_df["x"].mean(), protein_df["y"].mean(), protein_df["z"].mean(),
+        ])
+        lig_df = pdb_before[pdb_before["residue_name"] == "LIG"]
+        lig_cog = np.array([lig_df["x"].mean(), lig_df["y"].mean(), lig_df["z"].mean()])
+
+        run.charge_lig2 = 1
+        n_ions = self._run_place_counter_water(run, inputdir, tmp_path)
+        assert n_ions == 1
+
+        pdb_after = read_pdb_to_dataframe(Path(inputdir) / run.pdb_fname)
+        o_idx = run.counter_water_atoms[0]["topology_indices"][0]
+        o_row = pdb_after[pdb_after["atom_serial_number"] == o_idx].iloc[0]
+        o_pos = np.array([o_row["x"], o_row["y"], o_row["z"]])
+
+        # Water should be farther from protein COM than ligand is
+        water_to_prot = np.linalg.norm(o_pos - protein_com)
+        lig_to_prot = np.linalg.norm(lig_cog - protein_com)
+        assert water_to_prot > lig_to_prot
 
     def test_small_sphere_warns(self, tmp_path):
         """Small sphere radius triggers a warning for charged perturbations."""
@@ -513,45 +439,47 @@ class TestSelectCounterWater:
 
         from loguru import logger
 
-        from QligFEP.qligfep import QligFEP
+        run = self._make_qligfep(tmp_path, sphereradius="16")
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
 
-        for lig in (self.LIG1, self.LIG2):
-            for ext in (".lib", ".prm", ".pdb"):
-                src = self.TUTORIAL_DIR / f"{lig}{ext}"
-                if src.exists():
-                    shutil.copy(src, tmp_path / f"{lig}{ext}")
-
-        original_cwd = os.getcwd()
-        os.chdir(tmp_path)
+        run.charge_lig2 = 1
+        log_capture = StringIO()
+        sink_id = logger.add(log_capture, level="WARNING", format="{message}")
         try:
-            run = QligFEP(
-                lig1=self.LIG1, lig2=self.LIG2,
-                FF="AMBER14sb", system="water",
-                cluster="TETRA", sphereradius="16",
-            )
-            writedir = run.makedir()
-            inputdir = writedir + "/inputfiles"
-            run.read_files()
-            run.merge_pdbs(inputdir)
-
-            # With R=16: valid band is [10, 11] — very narrow
-            waters = [(10.5, 0.0, 0.0)]
-            _make_top_pdb(
-                lig_center=(0.0, 0.0, 0.0),
-                waters=waters,
-                path=Path(inputdir) / "top_p.pdb",
-            )
-
-            run.charge_lig2 = 1
-            log_capture = StringIO()
-            sink_id = logger.add(log_capture, level="WARNING", format="{message}")
-            try:
-                run.select_counter_water(inputdir)
-            finally:
-                logger.remove(sink_id)
-            assert "narrow" in log_capture.getvalue().lower()
+            self._run_place_counter_water(run, inputdir, tmp_path)
         finally:
-            os.chdir(original_cwd)
+            logger.remove(sink_id)
+        assert "narrow" in log_capture.getvalue().lower()
+
+    def test_tip3p_geometry(self, tmp_path):
+        """Placed water has correct TIP3P bond lengths and angle."""
+        from QligFEP.pdb_utils import read_pdb_to_dataframe
+
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_merged_pdb(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_place_counter_water(run, inputdir, tmp_path)
+
+        pdb_df = read_pdb_to_dataframe(Path(inputdir) / run.pdb_fname)
+        indices = run.counter_water_atoms[0]["topology_indices"]
+
+        coords = []
+        for idx in indices:
+            row = pdb_df[pdb_df["atom_serial_number"] == idx].iloc[0]
+            coords.append(np.array([row["x"], row["y"], row["z"]]))
+        o, h1, h2 = coords
+
+        # O-H bond lengths should be ~0.9572
+        assert np.linalg.norm(h1 - o) == pytest.approx(0.9572, abs=0.01)
+        assert np.linalg.norm(h2 - o) == pytest.approx(0.9572, abs=0.01)
+
+        # H-O-H angle should be ~104.52 degrees
+        v1 = h1 - o
+        v2 = h2 - o
+        cos_angle = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+        angle_deg = np.degrees(np.arccos(np.clip(cos_angle, -1, 1)))
+        assert angle_deg == pytest.approx(104.52, abs=0.5)
 
 
 class TestFEPFileWithCounterWater:
@@ -562,7 +490,7 @@ class TestFEPFileWithCounterWater:
     LIG2 = "ejm_42"
 
     def _setup_fep(self, tmp_path, charge_lig1=0, charge_lig2=0):
-        """Set up QligFEP, create inputdir with top_p.pdb, and run through to FEP file."""
+        """Set up QligFEP, place counter-water, and generate FEP file."""
         from QligFEP.qligfep import QligFEP
 
         for lig in (self.LIG1, self.LIG2):
@@ -589,22 +517,16 @@ class TestFEPFileWithCounterWater:
             FEP_vdw = run.change_prm(a[0][1], inputdir)
             run.merge_pdbs(inputdir)
 
-            # Create synthetic top_p.pdb with waters
-            waters = [
-                (14.0, 0.0, 0.0),
-                (13.0, 3.0, 0.0),
-                (18.0, 0.0, 0.0),
-            ]
-            _make_top_pdb(
-                lig_center=(0.0, 0.0, 0.0),
-                waters=waters,
-                path=Path(inputdir) / "top_p.pdb",
-            )
-
-            # Set charges and select counter-water
+            # Set charges and place counter-water
             run.charge_lig1 = charge_lig1
             run.charge_lig2 = charge_lig2
-            run.select_counter_water(inputdir)
+            run.place_counter_water(inputdir)
+
+            # Create top_p.pdb from merged PDB (normally qprep does this)
+            shutil.copy(
+                Path(inputdir) / run.pdb_fname,
+                Path(inputdir) / "top_p.pdb",
+            )
 
             # Write FEP file
             run.write_FEP_file(

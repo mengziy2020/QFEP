@@ -456,19 +456,19 @@ class QligFEP:
                 line = line[0:6] + atchange + line[11:22] + resnr + line[26:]
                 outfile.write(line)
 
-    def select_counter_water(self, writedir: str) -> int:
-        """Select existing water molecules to transform into counter-ions.
+    def place_counter_water(self, writedir: str) -> int:
+        """Place water molecules in the merged PDB to serve as counter-ions.
 
-        Called AFTER qprep. Picks HOH residues from top_p.pdb to serve as
-        co-alchemical counter-ions via water-to-ion transformation. Each water
-        produces 3 Q-atoms (O, H1, H2) that transform between water and ion+DUM
+        Called BEFORE qprep. Appends water atoms (O, H1, H2) as solute atoms
+        to the merged PDB so that qprep includes them in the solute topology.
+        Each water produces 3 Q-atoms that transform between water and ion+DUM
         states, keeping total system charge constant across all lambda values.
 
         Args:
-            writedir: Directory containing top_p.pdb (inputfiles subdirectory).
+            writedir: Directory containing the merged PDB (inputfiles subdirectory).
 
         Returns:
-            Number of counter-ions (waters selected).
+            Number of counter-ions (waters placed).
         """
         delta_q = self.charge_lig1 - self.charge_lig2
         if delta_q == 0:
@@ -526,106 +526,148 @@ class QligFEP:
             # HW may not be in atom_types section if it has zero VdW
             pass
 
-        # Parse top_p.pdb to find candidate HOH residues
-        pdb_df = read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
+        # Read the merged PDB to compute placement positions
+        pdb_path = Path(writedir) / self.pdb_fname
+        pdb_df = read_pdb_to_dataframe(pdb_path)
         lig_df = pdb_df[pdb_df["residue_name"] == "LIG"]
         lig_cog = np.array([lig_df["x"].mean(), lig_df["y"].mean(), lig_df["z"].mean()])
 
-        hoh_df = pdb_df[pdb_df["residue_name"] == "HOH"]
-        # Filter to oxygen atoms only for distance calculation
-        o_df = hoh_df[hoh_df["atom_name"].str.strip().str.startswith("O")]
-
         sphere_r = int(self.sphereradius)
-        min_dist = 10.0
-        max_dist = sphere_r - 5.0
         target_dist = sphere_r - 11.0
-        min_protein_dist = 5.0
+        target_dist = max(target_dist, 10.0)  # Ensure at least 10A from ligand
 
-        if max_dist - min_dist < 3.0:
+        if sphere_r - 5.0 - 10.0 < 3.0:
             logger.warning(
                 f"Sphere radius {sphere_r}A is narrow for counter-water placement: "
-                f"valid distance band is only {max_dist - min_dist:.1f}A wide "
-                f"([{min_dist}A, {max_dist}A] from ligand center). "
+                f"valid distance band is only {sphere_r - 5.0 - 10.0:.1f}A wide. "
                 f"Consider using a larger sphere for charge-changing perturbations."
             )
 
-        # Compute distances from ligand center
-        o_coords = o_df[["x", "y", "z"]].values.astype(float)
-        dists = np.linalg.norm(o_coords - lig_cog, axis=1)
+        # Choose placement direction away from protein
+        placement_dir = self._counter_water_direction(pdb_df, lig_cog)
 
-        # Filter by distance range from ligand
-        mask = (dists >= min_dist) & (dists <= max_dist)
+        # Compute positions for each counter-water
+        positions = []
+        for i in range(n_ions):
+            if i == 0:
+                o_pos = lig_cog + placement_dir * target_dist
+            else:
+                # Rotate direction for additional ions (120° apart)
+                angle = 2.0 * np.pi * i / n_ions
+                cos_a, sin_a = np.cos(angle), np.sin(angle)
+                # Rotate around an arbitrary perpendicular axis
+                perp = np.cross(placement_dir, [0, 0, 1])
+                if np.linalg.norm(perp) < 1e-6:
+                    perp = np.cross(placement_dir, [0, 1, 0])
+                perp = perp / np.linalg.norm(perp)
+                rotated = placement_dir * cos_a + perp * sin_a
+                rotated = rotated / np.linalg.norm(rotated)
+                o_pos = lig_cog + rotated * target_dist
+            positions.append(o_pos)
 
-        # Filter by distance from protein/solute heavy atoms
-        solute_residues = {"HOH", "LIG", "LID"}
-        solute_df = pdb_df[~pdb_df["residue_name"].isin(solute_residues)]
-        if len(solute_df) > 0:
-            solute_coords = solute_df[["x", "y", "z"]].values.astype(float)
-            for i in range(len(o_coords)):
-                if not mask[i]:
-                    continue
-                min_sol_dist = np.min(np.linalg.norm(solute_coords - o_coords[i], axis=1))
-                if min_sol_dist < min_protein_dist:
-                    mask[i] = False
+        # Append counter-water atoms to the merged PDB
+        last_serial = int(pdb_df["atom_serial_number"].max())
+        last_resseq = int(pdb_df["residue_seq_number"].max())
 
-        candidates = o_df[mask].copy()
-        candidate_dists = dists[mask]
-
-        if len(candidates) == 0:
-            raise ValueError(
-                f"No HOH residues found between {min_dist}A and {max_dist}A "
-                f"from ligand center (and >{min_protein_dist}A from solute) "
-                f"for counter-ion placement"
-            )
-
-        # Pick water closest to target distance
-        selected_indices = []
-        order = np.argsort(np.abs(candidate_dists - target_dist))
-        candidates_ordered = candidates.iloc[order]
-
-        for _, row in candidates_ordered.iterrows():
-            if len(selected_indices) >= n_ions:
-                break
-            coord = np.array([row["x"], row["y"], row["z"]], dtype=float)
-            # For N>1: ensure well-separated waters (>5A apart)
-            if selected_indices:
-                too_close = False
-                for prev_idx in selected_indices:
-                    prev_row = pdb_df[pdb_df["atom_serial_number"] == prev_idx].iloc[0]
-                    prev_coord = np.array([prev_row["x"], prev_row["y"], prev_row["z"]], dtype=float)
-                    if np.linalg.norm(coord - prev_coord) < 5.0:
-                        too_close = True
-                        break
-                if too_close:
-                    continue
-            selected_indices.append(int(row["atom_serial_number"]))
-
-        # Build counter_water_atoms list
         self.counter_water_atoms = []
-        for o_serial in selected_indices:
-            # Find the O atom and its H1, H2 in the same residue
-            o_row = pdb_df[pdb_df["atom_serial_number"] == o_serial].iloc[0]
-            resseq = o_row["residue_seq_number"]
-            residue_atoms = pdb_df[
-                (pdb_df["residue_name"] == "HOH") &
-                (pdb_df["residue_seq_number"] == resseq)
-            ].sort_values("atom_serial_number")
+        with open(pdb_path, "a") as f:
+            for i, o_pos in enumerate(positions):
+                resseq = last_resseq + 1 + i
+                o_serial = last_serial + 1 + i * 3
+                h1_serial = o_serial + 1
+                h2_serial = o_serial + 2
 
-            topo_indices = residue_atoms["atom_serial_number"].astype(int).tolist()
-            self.counter_water_atoms.append({
-                "topology_indices": topo_indices,
-                "qatoms": [o_qatom, h_qatom.copy(), h_qatom.copy()],
-            })
+                # TIP3P geometry: O-H = 0.9572A, H-O-H = 104.52°
+                h1_pos, h2_pos = self._tip3p_hydrogen_positions(o_pos, placement_dir)
+
+                f.write(pdb_parse_out([
+                    "ATOM  ", o_serial, "O", " ", "HOH", " ", resseq, " ",
+                    o_pos[0], o_pos[1], o_pos[2], 1.00, 0.00, " O", "  ",
+                ]) + "\n")
+                f.write(pdb_parse_out([
+                    "ATOM  ", h1_serial, "H1", " ", "HOH", " ", resseq, " ",
+                    h1_pos[0], h1_pos[1], h1_pos[2], 1.00, 0.00, " H", "  ",
+                ]) + "\n")
+                f.write(pdb_parse_out([
+                    "ATOM  ", h2_serial, "H2", " ", "HOH", " ", resseq, " ",
+                    h2_pos[0], h2_pos[1], h2_pos[2], 1.00, 0.00, " H", "  ",
+                ]) + "\n")
+
+                self.counter_water_atoms.append({
+                    "topology_indices": [o_serial, h1_serial, h2_serial],
+                    "qatoms": [o_qatom, h_qatom.copy(), h_qatom.copy()],
+                })
 
         self.n_counter_ions = n_ions
         self.counter_ion_vdw = vdw_lines
 
         logger.info(
-            f"Selected {n_ions} counter-water(s) for {self.ion_type} swap "
+            f"Placed {n_ions} counter-water(s) for {self.ion_type} swap "
             f"({o_qatom['type_s1']} -> {o_qatom['type_s2']})"
         )
 
         return n_ions
+
+    @staticmethod
+    def _tip3p_hydrogen_positions(o_pos, direction):
+        """Compute H1, H2 positions for a TIP3P water given O position.
+
+        Args:
+            o_pos: Oxygen position as numpy array.
+            direction: Reference direction for orienting the water.
+
+        Returns:
+            Tuple of (h1_pos, h2_pos) as numpy arrays.
+        """
+        bond_length = 0.9572  # TIP3P O-H bond length in Angstrom
+        half_angle = np.radians(104.52 / 2.0)
+
+        # Build a local frame: direction is z-axis
+        z = direction / np.linalg.norm(direction)
+        # Find a perpendicular vector
+        perp = np.cross(z, [1, 0, 0])
+        if np.linalg.norm(perp) < 1e-6:
+            perp = np.cross(z, [0, 1, 0])
+        x = perp / np.linalg.norm(perp)
+
+        # H atoms in the plane defined by z and x
+        h1_dir = z * np.cos(half_angle) + x * np.sin(half_angle)
+        h2_dir = z * np.cos(half_angle) - x * np.sin(half_angle)
+
+        h1_pos = o_pos + bond_length * h1_dir
+        h2_pos = o_pos + bond_length * h2_dir
+        return h1_pos, h2_pos
+
+    def _counter_water_direction(self, pdb_df, lig_cog):
+        """Compute placement direction for counter-water, away from protein.
+
+        For protein systems, places water opposite to the protein bulk.
+        For water systems, uses +x direction from the ligand center.
+
+        Args:
+            pdb_df: DataFrame of the merged PDB.
+            lig_cog: Ligand center of geometry as numpy array.
+
+        Returns:
+            Normalized direction vector as numpy array.
+        """
+        non_lig_residues = {"LIG", "LID", "HOH"}
+        protein_df = pdb_df[~pdb_df["residue_name"].isin(non_lig_residues)]
+
+        if len(protein_df) > 0:
+            protein_com = np.array([
+                protein_df["x"].mean(),
+                protein_df["y"].mean(),
+                protein_df["z"].mean(),
+            ])
+            # Direction from protein COM through ligand COG, extended outward
+            direction = lig_cog - protein_com
+            norm = np.linalg.norm(direction)
+            if norm > 1e-6:
+                return direction / norm
+
+        # Fallback: +x direction
+        return np.array([1.0, 0.0, 0.0])
 
     def _read_vdw_from_ff(self, atom_type: str) -> str:
         """Read VdW parameters for an atom type from the FF prm file.
