@@ -44,6 +44,23 @@ from .templates.sections import (
 )
 
 
+WATER_ATOM_TYPES = {
+    "AMBER14sb": ("OW", "HW"),
+    "OPLS2015": ("OT", "HT"),
+    "CHARMM36": ("OT", "HT"),
+}
+
+# TIP3P partial charges (consistent across all supported FFs)
+TIP3P_CHARGE_O = -0.834
+TIP3P_CHARGE_H = 0.417
+
+CHLORIDE_NAME = {
+    "AMBER14sb": "CHL",
+    "OPLS2015": "CLA",
+    "CHARMM36": "CLA",
+}
+
+
 class QligFEP:
     """
     Create dual topology FEP files based on two ligands
@@ -95,6 +112,7 @@ class QligFEP:
         self.ion_type = None
         self.counter_ion_qatom = None
         self.counter_ion_vdw = None
+        self.counter_water_atoms = None
 
         if self.system == "protein":
             # Get last atom and residue from complexfile!
@@ -439,38 +457,29 @@ class QligFEP:
                 line = line[0:6] + atchange + line[11:22] + resnr + line[26:]
                 outfile.write(line)
 
-    def place_counter_ions(self, writedir: str) -> int:
-        """Place co-alchemical counter-ions as Q-atoms in the combined PDB.
+    def select_counter_water(self, writedir: str) -> int:
+        """Select existing water molecules to transform into counter-ions.
 
-        Counter-ions are added to BOTH protein and water legs so the ion's
-        free energy contribution cancels in ddG.  Each ion is a Q-atom that
-        transitions between ghost (DUM, charge=0) and real (e.g. CHL, charge=-1)
-        states, keeping the total system charge constant across all lambda values.
+        Called AFTER qprep. Picks HOH residues from top_p.pdb to serve as
+        co-alchemical counter-ions via water-to-ion transformation. Each water
+        produces 3 Q-atoms (O, H1, H2) that transform between water and ion+DUM
+        states, keeping total system charge constant across all lambda values.
 
         Args:
-            writedir: Directory containing the combined PDB (inputfiles subdirectory).
+            writedir: Directory containing top_p.pdb (inputfiles subdirectory).
 
         Returns:
-            Number of counter-ions placed.
+            Number of counter-ions (waters selected).
         """
         delta_q = self.charge_lig1 - self.charge_lig2
         if delta_q == 0:
             return 0
 
-        # Temporary: in the future let's have standard 2-letter code for ions and not
-        # these made up names for Q because it demands for 3-letter residue names...
-        CHLORIDE_NAME = {
-            "AMBER14sb": "CHL",
-            "OPLS2015": "CLA",
-            "CHARMM36": "CLA",
-        }
         chloride = CHLORIDE_NAME.get(self.FF, "CLA")
-
+        water_o, water_h = WATER_ATOM_TYPES[self.FF]
         n_ions = abs(delta_q)
 
-        # Choose state assignment that minimizes absolute system charge.
-        # Option A: ion real in state 1 → system charge = charge_lig2
-        # Option B: ion real in state 2 → system charge = charge_lig1
+        # Choose state assignment that minimizes absolute system charge
         ion_real_in_state1 = abs(self.charge_lig2) <= abs(self.charge_lig1)
 
         if ion_real_in_state1:
@@ -478,80 +487,129 @@ class QligFEP:
         else:
             ion_real_charge = (self.charge_lig1 - self.charge_lig2) / n_ions
 
-        # Ion species: negative real charge → chloride, positive → sodium
         if ion_real_charge < 0:
             self.ion_type = chloride
         else:
             self.ion_type = "SOD"
-        ion_real_charge = round(ion_real_charge)  # always ±1 for integer formal charges
+        ion_real_charge = round(ion_real_charge)
 
+        # Build Q-atom descriptors for the 3 atoms in each counter-water
         if ion_real_in_state1:
-            ion_charge_s1 = float(ion_real_charge)
-            ion_charge_s2 = 0.0
-            ion_type_s1 = self.ion_type
-            ion_type_s2 = "DUM"
-            ion_sc_s1 = "0"
-            ion_sc_s2 = "20"
+            o_qatom = {
+                "charge_s1": float(ion_real_charge), "charge_s2": TIP3P_CHARGE_O,
+                "type_s1": self.ion_type, "type_s2": water_o,
+                "softcore_s1": "0", "softcore_s2": "0",
+            }
+            h_qatom = {
+                "charge_s1": 0.0, "charge_s2": TIP3P_CHARGE_H,
+                "type_s1": "DUM", "type_s2": water_h,
+                "softcore_s1": "0", "softcore_s2": "0",
+            }
         else:
-            ion_charge_s1 = 0.0
-            ion_charge_s2 = float(ion_real_charge)
-            ion_type_s1 = "DUM"
-            ion_type_s2 = self.ion_type
-            ion_sc_s1 = "20"
-            ion_sc_s2 = "0"
+            o_qatom = {
+                "charge_s1": TIP3P_CHARGE_O, "charge_s2": float(ion_real_charge),
+                "type_s1": water_o, "type_s2": self.ion_type,
+                "softcore_s1": "0", "softcore_s2": "0",
+            }
+            h_qatom = {
+                "charge_s1": TIP3P_CHARGE_H, "charge_s2": 0.0,
+                "type_s1": water_h, "type_s2": "DUM",
+                "softcore_s1": "0", "softcore_s2": "0",
+            }
+
+        # Read VdW parameters for ion and water atom types
+        vdw_lines = []
+        vdw_lines.append(self._read_vdw_from_ff(self.ion_type))
+        vdw_lines.append(self._read_vdw_from_ff(water_o))
+        try:
+            vdw_lines.append(self._read_vdw_from_ff(water_h))
+        except ValueError:
+            # HW may not be in atom_types section if it has zero VdW
+            pass
+
+        # Parse top_p.pdb to find candidate HOH residues
+        pdb_df = read_pdb_to_dataframe(Path(writedir) / "top_p.pdb")
+        lig_df = pdb_df[pdb_df["residue_name"] == "LIG"]
+        lig_cog = np.array([lig_df["x"].mean(), lig_df["y"].mean(), lig_df["z"].mean()])
+
+        hoh_df = pdb_df[pdb_df["residue_name"] == "HOH"]
+        # Filter to oxygen atoms only for distance calculation
+        o_df = hoh_df[hoh_df["atom_name"].str.strip().str.startswith("O")]
+
+        sphere_r = int(self.sphereradius)
+        min_dist = 10.0
+        max_dist = sphere_r - 5.0
+        target_dist = sphere_r - 11.0
+
+        # Compute distances from ligand center
+        o_coords = o_df[["x", "y", "z"]].values.astype(float)
+        dists = np.linalg.norm(o_coords - lig_cog, axis=1)
+
+        # Filter by distance range
+        mask = (dists >= min_dist) & (dists <= max_dist)
+        candidates = o_df[mask].copy()
+        candidate_dists = dists[mask]
+
+        if len(candidates) == 0:
+            raise ValueError(
+                f"No HOH residues found between {min_dist}A and {max_dist}A "
+                f"from ligand center for counter-ion placement"
+            )
+
+        # Pick water closest to target distance
+        selected_indices = []
+        order = np.argsort(np.abs(candidate_dists - target_dist))
+        candidates_ordered = candidates.iloc[order]
+
+        for _, row in candidates_ordered.iterrows():
+            if len(selected_indices) >= n_ions:
+                break
+            coord = np.array([row["x"], row["y"], row["z"]], dtype=float)
+            # For N>1: ensure well-separated waters (>5A apart)
+            if selected_indices:
+                too_close = False
+                for prev_idx in selected_indices:
+                    prev_row = pdb_df[pdb_df["atom_serial_number"] == prev_idx].iloc[0]
+                    prev_coord = np.array([prev_row["x"], prev_row["y"], prev_row["z"]], dtype=float)
+                    if np.linalg.norm(coord - prev_coord) < 5.0:
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+            selected_indices.append(int(row["atom_serial_number"]))
+
+        # Build counter_water_atoms list
+        self.counter_water_atoms = []
+        for o_serial in selected_indices:
+            # Find the O atom and its H1, H2 in the same residue
+            o_row = pdb_df[pdb_df["atom_serial_number"] == o_serial].iloc[0]
+            resseq = o_row["residue_seq_number"]
+            residue_atoms = pdb_df[
+                (pdb_df["residue_name"] == "HOH") &
+                (pdb_df["residue_seq_number"] == resseq)
+            ].sort_values("atom_serial_number")
+
+            topo_indices = residue_atoms["atom_serial_number"].astype(int).tolist()
+            self.counter_water_atoms.append({
+                "topology_indices": topo_indices,
+                "qatoms": [o_qatom, h_qatom.copy(), h_qatom.copy()],
+            })
 
         self.n_counter_ions = n_ions
-        self.counter_ion_qatom = {
-            "charge_s1": ion_charge_s1,
-            "charge_s2": ion_charge_s2,
-            "type_s1": ion_type_s1,
-            "type_s2": ion_type_s2,
-            "softcore_s1": ion_sc_s1,
-            "softcore_s2": ion_sc_s2,
-        }
-
-        # Read the ion's VdW parameters from the FF parameter file
-        self.counter_ion_vdw = self._read_ion_vdw_from_ff()
+        self.counter_ion_vdw = vdw_lines
 
         logger.info(
-            f"Placing {n_ions} co-alchemical {self.ion_type} ion(s) "
-            f"({ion_type_s1} -> {ion_type_s2})"
+            f"Selected {n_ions} counter-water(s) for {self.ion_type} swap "
+            f"({o_qatom['type_s1']} -> {o_qatom['type_s2']})"
         )
-
-        cog = np.array(COG(self.lig1 + ".pdb"))
-        ion_radius = int(self.sphereradius) - 11
-        ion_xyz = minimize_coulomb_on_sphere(n_ions, ion_radius, cog, seed=42)
-
-        # Read existing PDB to get last atom serial and residue number
-        pdb_path = Path(writedir) / self.pdb_fname
-        pdb_text = pdb_path.read_text()
-        last_atnr = 0
-        last_resnr = 0
-        for line in pdb_text.splitlines():
-            if line.startswith(("ATOM", "HETATM")):
-                try:
-                    last_atnr = max(last_atnr, int(line[6:11]))
-                    last_resnr = max(last_resnr, int(line[22:26]))
-                except (ValueError, IndexError):
-                    continue
-
-        # Append ion ATOM lines to the combined PDB
-        with open(pdb_path, "a") as outfile:
-            for i in range(n_ions):
-                atnr = last_atnr + 1 + i
-                resnr = last_resnr + 1 + i
-                x, y, z = ion_xyz[i]
-                ion_name = self.ion_type
-                line = (
-                    f"ATOM  {atnr:5d}  {ion_name:<3s} {ion_name:<4s} {resnr:4d}    "
-                    f"{x:8.3f}{y:8.3f}{z:8.3f}  0.00  0.00\n"
-                )
-                outfile.write(line)
 
         return n_ions
 
-    def _read_ion_vdw_from_ff(self) -> str:
-        """Read the counter-ion's VdW parameters from the FF prm file.
+    def _read_vdw_from_ff(self, atom_type: str) -> str:
+        """Read VdW parameters for an atom type from the FF prm file.
+
+        Args:
+            atom_type: Atom type name to look up (e.g. "CHL", "OW", "HW").
 
         Returns:
             Formatted VdW line for the FEP [atom_types] section.
@@ -566,14 +624,14 @@ class QligFEP:
                     break
                 if in_atom_types:
                     parts = line.split()
-                    if parts and parts[0] == self.ion_type:
+                    if parts and parts[0] == atom_type:
                         return (
                             f"{parts[0]:10}{parts[1]:10}{parts[3]:10}"
                             f"{str(0):10}{str(0):10}"
                             f"{parts[4]:10}{parts[5]:10}{parts[6]:10}"
                         )
         raise ValueError(
-            f"Could not find VdW parameters for {self.ion_type} in {self.prm_file}"
+            f"Could not find VdW parameters for {atom_type} in {self.prm_file}"
         )
 
     def write_water_pdb(self, writedir):

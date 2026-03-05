@@ -1,8 +1,8 @@
-"""Tests for counter-ion placement on a sphere via Coulomb energy minimization."""
+"""Tests for counter-ion handling via co-alchemical water-to-ion swaps."""
 
+import os
 import shutil
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -148,11 +148,57 @@ class TestMinimizeCoulombOnSphere:
         np.testing.assert_array_equal(xyz1, xyz2)
 
 
-class TestPlaceCounterIonsCoAlchemical:
-    """Tests for co-alchemical counter-ion placement.
+def _make_pdb_line(serial, name, resname, resseq, x, y, z):
+    """Generate a PDB ATOM line."""
+    return (
+        f"ATOM  {serial:5d} {name:<4s} {resname:<4s} {resseq:4d}    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00\n"
+    )
 
-    Uses a real QligFEP instance with Tyk2 tutorial data to test that
-    counter-ions are placed as Q-atoms in both protein and water legs.
+
+def _make_top_pdb(lig_center, waters, path):
+    """Create a synthetic top_p.pdb with LIG atoms and HOH residues.
+
+    Args:
+        lig_center: (x, y, z) coordinates for ligand atoms
+        waters: list of (x, y, z) positions for water oxygens
+        path: output file path
+    """
+    serial = 0
+    resseq = 0
+    lines = []
+
+    # LIG residue: 3 atoms near lig_center
+    resseq += 1
+    cx, cy, cz = lig_center
+    for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
+        serial += 1
+        lines.append(_make_pdb_line(serial, name, "LIG", resseq, cx + dx, cy, cz))
+
+    # LID residue: 3 atoms near lig_center (offset slightly)
+    resseq += 1
+    for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
+        serial += 1
+        lines.append(_make_pdb_line(serial, name, "LID", resseq, cx + dx + 0.001, cy + 0.001, cz + 0.001))
+
+    # HOH residues
+    for wx, wy, wz in waters:
+        resseq += 1
+        serial += 1
+        lines.append(_make_pdb_line(serial, "O", "HOH", resseq, wx, wy, wz))
+        serial += 1
+        lines.append(_make_pdb_line(serial, "H1", "HOH", resseq, wx + 0.8, wy + 0.6, wz))
+        serial += 1
+        lines.append(_make_pdb_line(serial, "H2", "HOH", resseq, wx - 0.8, wy + 0.6, wz))
+
+    Path(path).write_text("".join(lines))
+
+
+class TestSelectCounterWater:
+    """Tests for co-alchemical water-to-ion counter-water selection.
+
+    Uses a real QligFEP instance with Tyk2 tutorial data and a synthetic
+    top_p.pdb to test that counter-waters are selected as Q-atoms.
     """
 
     TUTORIAL_DIR = Path(__file__).parents[2] / "tutorials" / "Tyk2" / "setupFEP"
@@ -163,14 +209,11 @@ class TestPlaceCounterIonsCoAlchemical:
         """Create a QligFEP instance in tmp_path with real tutorial ligand files."""
         from QligFEP.qligfep import QligFEP
 
-        # Copy ligand files to tmp_path
         for lig in (self.LIG1, self.LIG2):
             for ext in (".lib", ".prm", ".pdb"):
                 src = self.TUTORIAL_DIR / f"{lig}{ext}"
                 if src.exists():
                     shutil.copy(src, tmp_path / f"{lig}{ext}")
-
-        import os
 
         original_cwd = os.getcwd()
         os.chdir(tmp_path)
@@ -187,10 +230,11 @@ class TestPlaceCounterIonsCoAlchemical:
             os.chdir(original_cwd)
         return run
 
-    def _prepare_inputdir(self, run, tmp_path):
-        """Run the initial steps to create the merged PDB needed by place_counter_ions."""
-        import os
+    def _prepare_with_top_pdb(self, run, tmp_path, waters=None):
+        """Create inputdir and synthetic top_p.pdb with HOH residues.
 
+        Default waters are placed at various distances from the ligand center (0,0,0).
+        """
         original_cwd = os.getcwd()
         os.chdir(tmp_path)
         try:
@@ -198,93 +242,191 @@ class TestPlaceCounterIonsCoAlchemical:
             inputdir = writedir + "/inputfiles"
             run.read_files()
             run.merge_pdbs(inputdir)
+
+            # Create synthetic top_p.pdb
+            if waters is None:
+                # Ligand is at ~(0,0,0) for water system
+                # Place waters at various distances:
+                waters = [
+                    (5.0, 0.0, 0.0),     # 5A - too close (< 10A)
+                    (14.0, 0.0, 0.0),    # 14A - ideal (target = 25-11 = 14A)
+                    (13.0, 3.0, 0.0),    # ~13.3A - good candidate
+                    (18.0, 0.0, 0.0),    # 18A - valid but farther
+                    (22.0, 0.0, 0.0),    # 22A - too far (> 25-5 = 20A)
+                ]
+            _make_top_pdb(
+                lig_center=(0.0, 0.0, 0.0),
+                waters=waters,
+                path=Path(inputdir) / "top_p.pdb",
+            )
             return inputdir
         finally:
             os.chdir(original_cwd)
 
-    def _run_place_counter_ions(self, run, inputdir, tmp_path):
-        """Run place_counter_ions in the correct cwd (COG uses relative paths)."""
-        import os
-
+    def _run_select_counter_water(self, run, inputdir, tmp_path):
+        """Run select_counter_water in the correct cwd."""
         original_cwd = os.getcwd()
         os.chdir(tmp_path)
         try:
-            return run.place_counter_ions(inputdir)
+            return run.select_counter_water(inputdir)
         finally:
             os.chdir(original_cwd)
 
-    def test_same_charge_no_ions(self, tmp_path):
-        """lig1=0, lig2=0 (same charge) -> 0 ions."""
+    def test_same_charge_no_counter_water(self, tmp_path):
+        """lig1=0, lig2=0 (same charge) -> no counter-water selected."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_inputdir(run, tmp_path)
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
         assert n_ions == 0
+        assert run.n_counter_ions == 0
+        assert run.counter_water_atoms is None
 
-    def test_neutral_to_positive_places_chloride(self, tmp_path):
-        """lig1=0, lig2=+1: 1 CHL ion, ghost in state 1, real in state 2."""
+    def test_neutral_to_positive_selects_water_for_chloride(self, tmp_path):
+        """lig1=0, lig2=+1: selects water, O->CHL, H->DUM in state 2."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_inputdir(run, tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
 
-        run.charge_lig2 = 1  # simulate charge-changing perturbation
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
+        run.charge_lig2 = 1
+        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
 
         assert n_ions == 1
         assert run.ion_type == "CHL"
-        assert run.counter_ion_qatom["charge_s1"] == 0.0
-        assert run.counter_ion_qatom["charge_s2"] == -1.0
-        assert run.counter_ion_qatom["type_s1"] == "DUM"
-        assert run.counter_ion_qatom["type_s2"] == "CHL"
+        assert run.n_counter_ions == 1
 
-    def test_positive_to_neutral_places_chloride(self, tmp_path):
-        """lig1=+1, lig2=0: 1 CHL ion, real in state 1, ghost in state 2."""
+        # Should have 1 counter-water with 3 Q-atoms
+        assert len(run.counter_water_atoms) == 1
+        cw = run.counter_water_atoms[0]
+        assert len(cw["topology_indices"]) == 3
+        assert len(cw["qatoms"]) == 3
+
+        # Ion is real in state 2 (lig2 is charged)
+        o_qatom = cw["qatoms"][0]
+        assert o_qatom["type_s1"] == "OW"
+        assert o_qatom["type_s2"] == "CHL"
+        assert o_qatom["charge_s1"] == pytest.approx(-0.834)
+        assert o_qatom["charge_s2"] == pytest.approx(-1.0)
+
+        h1_qatom = cw["qatoms"][1]
+        assert h1_qatom["type_s1"] == "HW"
+        assert h1_qatom["type_s2"] == "DUM"
+        assert h1_qatom["charge_s1"] == pytest.approx(0.417)
+        assert h1_qatom["charge_s2"] == pytest.approx(0.0)
+
+    def test_positive_to_neutral_selects_water_for_chloride(self, tmp_path):
+        """lig1=+1, lig2=0: ion real in state 1, CHL->OW."""
         run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_inputdir(run, tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
 
-        run.charge_lig1 = 1  # simulate charge-changing perturbation
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
+        run.charge_lig1 = 1
+        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
 
         assert n_ions == 1
         assert run.ion_type == "CHL"
-        assert run.counter_ion_qatom["charge_s1"] == -1.0
-        assert run.counter_ion_qatom["charge_s2"] == 0.0
-        assert run.counter_ion_qatom["type_s1"] == "CHL"
-        assert run.counter_ion_qatom["type_s2"] == "DUM"
 
-    def test_protein_system_also_gets_ions(self, tmp_path):
-        """Counter-ions are placed in both protein and water legs."""
+        cw = run.counter_water_atoms[0]
+        o_qatom = cw["qatoms"][0]
+        assert o_qatom["type_s1"] == "CHL"
+        assert o_qatom["type_s2"] == "OW"
+        assert o_qatom["charge_s1"] == pytest.approx(-1.0)
+        assert o_qatom["charge_s2"] == pytest.approx(-0.834)
+
+        h1_qatom = cw["qatoms"][1]
+        assert h1_qatom["type_s1"] == "DUM"
+        assert h1_qatom["type_s2"] == "HW"
+        assert h1_qatom["charge_s1"] == pytest.approx(0.0)
+        assert h1_qatom["charge_s2"] == pytest.approx(0.417)
+
+    def test_negative_to_neutral_selects_water_for_sodium(self, tmp_path):
+        """lig1=-1, lig2=0: SOD real in state 1."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+
+        run.charge_lig1 = -1
+        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
+
+        assert n_ions == 1
+        assert run.ion_type == "SOD"
+
+        cw = run.counter_water_atoms[0]
+        o_qatom = cw["qatoms"][0]
+        assert o_qatom["type_s1"] == "SOD"
+        assert o_qatom["type_s2"] == "OW"
+        assert o_qatom["charge_s1"] == pytest.approx(1.0)
+        assert o_qatom["charge_s2"] == pytest.approx(-0.834)
+
+    def test_water_selection_distance_criteria(self, tmp_path):
+        """Selected water is within valid distance range from ligand center."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_select_counter_water(run, inputdir, tmp_path)
+
+        # With sphereradius=25: valid range is 10A to 20A, target is 14A
+        # The water at (14,0,0) is exactly at the target distance
+        cw = run.counter_water_atoms[0]
+        # Check we picked the water at 14A (atom serial 8 = 4th water O,
+        # but actually the 2nd water O at 14A is serial 10)
+        from QligFEP.pdb_utils import read_pdb_to_dataframe
+        pdb_df = read_pdb_to_dataframe(Path(inputdir) / "top_p.pdb")
+        o_idx = cw["topology_indices"][0]
+        o_row = pdb_df[pdb_df["atom_serial_number"] == o_idx].iloc[0]
+        dist = np.sqrt(o_row["x"]**2 + o_row["y"]**2 + o_row["z"]**2)
+        assert 10.0 <= dist <= 20.0
+
+    def test_three_qatoms_per_counter_water(self, tmp_path):
+        """Each counter-water produces 3 Q-atom descriptors (O, H1, H2)."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_select_counter_water(run, inputdir, tmp_path)
+
+        cw = run.counter_water_atoms[0]
+        assert len(cw["qatoms"]) == 3
+        assert len(cw["topology_indices"]) == 3
+        # Topology indices should be consecutive (O, H1, H2 in same residue)
+        indices = cw["topology_indices"]
+        assert indices[1] == indices[0] + 1
+        assert indices[2] == indices[0] + 2
+
+    def test_no_softcore_needed(self, tmp_path):
+        """All softcore values are 0 for water-to-ion swap."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_select_counter_water(run, inputdir, tmp_path)
+
+        cw = run.counter_water_atoms[0]
+        for qatom in cw["qatoms"]:
+            assert qatom["softcore_s1"] == "0"
+            assert qatom["softcore_s2"] == "0"
+
+    def test_vdw_params_include_water_types(self, tmp_path):
+        """VdW params include OW and HW lines for AMBER14sb."""
+        run = self._make_qligfep(tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
+
+        run.charge_lig2 = 1
+        self._run_select_counter_water(run, inputdir, tmp_path)
+
+        vdw_lines = run.counter_ion_vdw
+        assert isinstance(vdw_lines, list)
+        vdw_types = [line.split()[0] for line in vdw_lines]
+        assert "OW" in vdw_types
+        assert "HW" in vdw_types
+        assert "CHL" in vdw_types
+
+    def test_protein_system_also_gets_counter_water(self, tmp_path):
+        """Counter-water is selected in protein system too."""
         src_pdb = self.TUTORIAL_DIR / "ejm_31.pdb"
         shutil.copy(src_pdb, tmp_path / "protein.pdb")
 
         run = self._make_qligfep(tmp_path, system="protein")
-        inputdir = self._prepare_inputdir(run, tmp_path)
+        inputdir = self._prepare_with_top_pdb(run, tmp_path)
 
         run.charge_lig2 = 1
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
+        n_ions = self._run_select_counter_water(run, inputdir, tmp_path)
         assert n_ions == 1
         assert run.ion_type == "CHL"
-
-    def test_negative_to_neutral_places_sodium(self, tmp_path):
-        """lig1=-1, lig2=0: 1 SOD ion, real in state 1, ghost in state 2."""
-        run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_inputdir(run, tmp_path)
-
-        run.charge_lig1 = -1  # simulate negative-charged ligand
-        n_ions = self._run_place_counter_ions(run, inputdir, tmp_path)
-
-        assert n_ions == 1
-        assert run.ion_type == "SOD"
-        assert run.counter_ion_qatom["charge_s1"] == 1.0
-        assert run.counter_ion_qatom["charge_s2"] == 0.0
-        assert run.counter_ion_qatom["type_s1"] == "SOD"
-        assert run.counter_ion_qatom["type_s2"] == "DUM"
-
-    def test_vdw_params_read_from_ff(self, tmp_path):
-        """Ion VdW parameters are read from the FF parameter file."""
-        run = self._make_qligfep(tmp_path)
-        inputdir = self._prepare_inputdir(run, tmp_path)
-
-        run.charge_lig2 = 1
-        self._run_place_counter_ions(run, inputdir, tmp_path)
-
-        assert run.counter_ion_vdw is not None
-        assert "CHL" in run.counter_ion_vdw
