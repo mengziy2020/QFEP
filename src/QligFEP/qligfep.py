@@ -539,20 +539,43 @@ class QligFEP:
         min_dist = 10.0
         max_dist = sphere_r - 5.0
         target_dist = sphere_r - 11.0
+        min_protein_dist = 5.0
+
+        if max_dist - min_dist < 3.0:
+            logger.warning(
+                f"Sphere radius {sphere_r}A is narrow for counter-water placement: "
+                f"valid distance band is only {max_dist - min_dist:.1f}A wide "
+                f"([{min_dist}A, {max_dist}A] from ligand center). "
+                f"Consider using a larger sphere for charge-changing perturbations."
+            )
 
         # Compute distances from ligand center
         o_coords = o_df[["x", "y", "z"]].values.astype(float)
         dists = np.linalg.norm(o_coords - lig_cog, axis=1)
 
-        # Filter by distance range
+        # Filter by distance range from ligand
         mask = (dists >= min_dist) & (dists <= max_dist)
+
+        # Filter by distance from protein/solute heavy atoms
+        solute_residues = {"HOH", "LIG", "LID"}
+        solute_df = pdb_df[~pdb_df["residue_name"].isin(solute_residues)]
+        if len(solute_df) > 0:
+            solute_coords = solute_df[["x", "y", "z"]].values.astype(float)
+            for i in range(len(o_coords)):
+                if not mask[i]:
+                    continue
+                min_sol_dist = np.min(np.linalg.norm(solute_coords - o_coords[i], axis=1))
+                if min_sol_dist < min_protein_dist:
+                    mask[i] = False
+
         candidates = o_df[mask].copy()
         candidate_dists = dists[mask]
 
         if len(candidates) == 0:
             raise ValueError(
                 f"No HOH residues found between {min_dist}A and {max_dist}A "
-                f"from ligand center for counter-ion placement"
+                f"from ligand center (and >{min_protein_dist}A from solute) "
+                f"for counter-ion placement"
             )
 
         # Pick water closest to target distance

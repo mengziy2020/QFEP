@@ -431,6 +431,128 @@ class TestSelectCounterWater:
         assert n_ions == 1
         assert run.ion_type == "CHL"
 
+    def test_avoids_water_near_protein(self, tmp_path):
+        """Counter-water should not be selected near protein atoms."""
+        src_pdb = self.TUTORIAL_DIR / "ejm_31.pdb"
+        shutil.copy(src_pdb, tmp_path / "protein.pdb")
+
+        run = self._make_qligfep(tmp_path, system="protein")
+
+        original_cwd = os.getcwd()
+        os.chdir(tmp_path)
+        try:
+            writedir = run.makedir()
+            inputdir = writedir + "/inputfiles"
+            run.read_files()
+            run.merge_pdbs(inputdir)
+
+            # Build a top_p.pdb with:
+            # - protein atom at (13.5, 0, 0) — near the 14A water
+            # - LIG at origin
+            # - water at (14, 0, 0) — only 0.5A from protein → should be skipped
+            # - water at (16, 0, 0) — 2.5A from protein → should also be skipped
+            # - water at (14, 14, 0) — ~19.8A from lig, far from protein → should be picked
+            serial = 0
+            resseq = 0
+            lines = []
+
+            # Protein atom
+            resseq += 1
+            serial += 1
+            lines.append(_make_pdb_line(serial, "CA", "ALA", resseq, 13.5, 0.0, 0.0))
+
+            # LIG
+            resseq += 1
+            for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
+                serial += 1
+                lines.append(_make_pdb_line(serial, name, "LIG", resseq, dx, 0.0, 0.0))
+
+            # LID
+            resseq += 1
+            for dx, name in [(0.0, "C1"), (0.5, "C2"), (-0.5, "C3")]:
+                serial += 1
+                lines.append(_make_pdb_line(serial, name, "LID", resseq, dx + 0.001, 0.001, 0.001))
+
+            # Water near protein (should be filtered out)
+            for wx, wy, wz in [(14.0, 0.0, 0.0), (16.0, 0.0, 0.0)]:
+                resseq += 1
+                serial += 1
+                lines.append(_make_pdb_line(serial, "O", "HOH", resseq, wx, wy, wz))
+                serial += 1
+                lines.append(_make_pdb_line(serial, "H1", "HOH", resseq, wx + 0.8, wy + 0.6, wz))
+                serial += 1
+                lines.append(_make_pdb_line(serial, "H2", "HOH", resseq, wx - 0.8, wy + 0.6, wz))
+
+            # Water far from protein (should be picked)
+            resseq += 1
+            serial += 1
+            lines.append(_make_pdb_line(serial, "O", "HOH", resseq, 14.0, 14.0, 0.0))
+            serial += 1
+            lines.append(_make_pdb_line(serial, "H1", "HOH", resseq, 14.8, 14.6, 0.0))
+            serial += 1
+            lines.append(_make_pdb_line(serial, "H2", "HOH", resseq, 13.2, 14.6, 0.0))
+
+            Path(inputdir, "top_p.pdb").write_text("".join(lines))
+        finally:
+            os.chdir(original_cwd)
+
+        run.charge_lig2 = 1
+        self._run_select_counter_water(run, inputdir, tmp_path)
+
+        # Should have picked the water at (14, 14, 0), not the ones near protein
+        from QligFEP.pdb_utils import read_pdb_to_dataframe
+        pdb_df = read_pdb_to_dataframe(Path(inputdir) / "top_p.pdb")
+        o_idx = run.counter_water_atoms[0]["topology_indices"][0]
+        o_row = pdb_df[pdb_df["atom_serial_number"] == o_idx].iloc[0]
+        assert o_row["x"] == pytest.approx(14.0)
+        assert o_row["y"] == pytest.approx(14.0)
+
+    def test_small_sphere_warns(self, tmp_path):
+        """Small sphere radius triggers a warning for charged perturbations."""
+        from io import StringIO
+
+        from loguru import logger
+
+        from QligFEP.qligfep import QligFEP
+
+        for lig in (self.LIG1, self.LIG2):
+            for ext in (".lib", ".prm", ".pdb"):
+                src = self.TUTORIAL_DIR / f"{lig}{ext}"
+                if src.exists():
+                    shutil.copy(src, tmp_path / f"{lig}{ext}")
+
+        original_cwd = os.getcwd()
+        os.chdir(tmp_path)
+        try:
+            run = QligFEP(
+                lig1=self.LIG1, lig2=self.LIG2,
+                FF="AMBER14sb", system="water",
+                cluster="TETRA", sphereradius="16",
+            )
+            writedir = run.makedir()
+            inputdir = writedir + "/inputfiles"
+            run.read_files()
+            run.merge_pdbs(inputdir)
+
+            # With R=16: valid band is [10, 11] — very narrow
+            waters = [(10.5, 0.0, 0.0)]
+            _make_top_pdb(
+                lig_center=(0.0, 0.0, 0.0),
+                waters=waters,
+                path=Path(inputdir) / "top_p.pdb",
+            )
+
+            run.charge_lig2 = 1
+            log_capture = StringIO()
+            sink_id = logger.add(log_capture, level="WARNING", format="{message}")
+            try:
+                run.select_counter_water(inputdir)
+            finally:
+                logger.remove(sink_id)
+            assert "narrow" in log_capture.getvalue().lower()
+        finally:
+            os.chdir(original_cwd)
+
 
 class TestFEPFileWithCounterWater:
     """Tests for FEP file output with counter-water Q-atoms."""
