@@ -11,7 +11,6 @@ import pandas as pd
 from sklearn.neighbors import NearestNeighbors
 
 from .CLI.utils import handle_cysbonds
-
 from .functions import COG, kT, overlapping_pairs, sigmoid
 from .IO import get_force_field_paths, qprep_error_check, replace, run_qprep
 from .logger import logger
@@ -41,7 +40,6 @@ from .templates.sections import (
     format_sequence_restraint,
     format_water_restraint,
 )
-
 
 WATER_ATOM_TYPES = {
     "AMBER14sb": ("OW", "HW"),
@@ -402,9 +400,11 @@ class QligFEP:
                 for cw in self.counter_water_atoms:
                     for qatom in cw["qatoms"]:
                         q_idx += 1
-                        outfile.write("{:<5}{:>10}{:>10}\n".format(
-                            str(q_idx), qatom["softcore_s1"], qatom["softcore_s2"]
-                        ))
+                        outfile.write(
+                            "{:<5}{:>10}{:>10}\n".format(
+                                str(q_idx), qatom["softcore_s1"], qatom["softcore_s2"]
+                            )
+                        )
             outfile.write("\n\n")
 
             # changing atom types
@@ -498,25 +498,37 @@ class QligFEP:
         # Build Q-atom descriptors for the 3 atoms in each counter-water
         if ion_real_in_state1:
             o_qatom = {
-                "charge_s1": float(ion_real_charge), "charge_s2": TIP3P_CHARGE_O,
-                "type_s1": self.ion_type, "type_s2": water_o,
-                "softcore_s1": "0", "softcore_s2": "0",
+                "charge_s1": float(ion_real_charge),
+                "charge_s2": TIP3P_CHARGE_O,
+                "type_s1": self.ion_type,
+                "type_s2": water_o,
+                "softcore_s1": "0",
+                "softcore_s2": "0",
             }
             h_qatom = {
-                "charge_s1": 0.0, "charge_s2": TIP3P_CHARGE_H,
-                "type_s1": "DUM", "type_s2": water_h,
-                "softcore_s1": "0", "softcore_s2": "0",
+                "charge_s1": 0.0,
+                "charge_s2": TIP3P_CHARGE_H,
+                "type_s1": "DUM",
+                "type_s2": water_h,
+                "softcore_s1": "0",
+                "softcore_s2": "0",
             }
         else:
             o_qatom = {
-                "charge_s1": TIP3P_CHARGE_O, "charge_s2": float(ion_real_charge),
-                "type_s1": water_o, "type_s2": self.ion_type,
-                "softcore_s1": "0", "softcore_s2": "0",
+                "charge_s1": TIP3P_CHARGE_O,
+                "charge_s2": float(ion_real_charge),
+                "type_s1": water_o,
+                "type_s2": self.ion_type,
+                "softcore_s1": "0",
+                "softcore_s2": "0",
             }
             h_qatom = {
-                "charge_s1": TIP3P_CHARGE_H, "charge_s2": 0.0,
-                "type_s1": water_h, "type_s2": "DUM",
-                "softcore_s1": "0", "softcore_s2": "0",
+                "charge_s1": TIP3P_CHARGE_H,
+                "charge_s2": 0.0,
+                "type_s1": water_h,
+                "type_s2": "DUM",
+                "softcore_s1": "0",
+                "softcore_s2": "0",
             }
 
         # Read VdW parameters for ion and water atom types
@@ -576,6 +588,26 @@ class QligFEP:
         last_resseq = int(pdb_df["residue_seq_number"].max())
         resname = COUNTER_WATER_RESNAME
 
+        def _pdb_atom(serial, name, resseq, pos, element):
+            "Helper to format a PDB ATOM line for a counter-water atom"
+            return pdb_parse_out(
+                [
+                    "ATOM  ",
+                    serial,
+                    name,
+                    " ",
+                    resname,
+                    " ",
+                    resseq,
+                    " ",
+                    *pos,
+                    1.00,
+                    0.00,
+                    element,
+                    "  ",
+                ]
+            )
+
         self.counter_water_atoms = []
         with open(pdb_path, "a") as f:
             for i, o_pos in enumerate(positions):
@@ -587,23 +619,16 @@ class QligFEP:
                 # TIP3P geometry: O-H = 0.9572A, H-O-H = 104.52°
                 h1_pos, h2_pos = self._tip3p_hydrogen_positions(o_pos, placement_dir)
 
-                f.write(pdb_parse_out([
-                    "ATOM  ", o_serial, "O", " ", resname, " ", resseq, " ",
-                    o_pos[0], o_pos[1], o_pos[2], 1.00, 0.00, " O", "  ",
-                ]) + "\n")
-                f.write(pdb_parse_out([
-                    "ATOM  ", h1_serial, "H1", " ", resname, " ", resseq, " ",
-                    h1_pos[0], h1_pos[1], h1_pos[2], 1.00, 0.00, " H", "  ",
-                ]) + "\n")
-                f.write(pdb_parse_out([
-                    "ATOM  ", h2_serial, "H2", " ", resname, " ", resseq, " ",
-                    h2_pos[0], h2_pos[1], h2_pos[2], 1.00, 0.00, " H", "  ",
-                ]) + "\n")
+                f.write(_pdb_atom(o_serial, "O", resseq, o_pos, " O") + "\n")
+                f.write(_pdb_atom(h1_serial, "H1", resseq, h1_pos, " H") + "\n")
+                f.write(_pdb_atom(h2_serial, "H2", resseq, h2_pos, " H") + "\n")
 
-                self.counter_water_atoms.append({
-                    "topology_indices": [o_serial, h1_serial, h2_serial],
-                    "qatoms": [o_qatom, h_qatom.copy(), h_qatom.copy()],
-                })
+                self.counter_water_atoms.append(
+                    {
+                        "topology_indices": [o_serial, h1_serial, h2_serial],
+                        "qatoms": [o_qatom, h_qatom.copy(), h_qatom.copy()],
+                    }
+                )
 
         self.n_counter_ions = n_ions
         self.counter_ion_vdw = vdw_lines
@@ -646,9 +671,7 @@ class QligFEP:
             )
 
         for i, resseq in enumerate(cwt_resseqs):
-            res_atoms = cwt_df[cwt_df["residue_seq_number"] == resseq].sort_values(
-                "atom_serial_number"
-            )
+            res_atoms = cwt_df[cwt_df["residue_seq_number"] == resseq].sort_values("atom_serial_number")
             topo_indices = res_atoms["atom_serial_number"].astype(int).tolist()
             self.counter_water_atoms[i]["topology_indices"] = topo_indices
 
@@ -724,11 +747,13 @@ class QligFEP:
         protein_df = pdb_df[~pdb_df["residue_name"].isin(non_lig_residues)]
 
         if len(protein_df) > 0:
-            protein_com = np.array([
-                protein_df["x"].mean(),
-                protein_df["y"].mean(),
-                protein_df["z"].mean(),
-            ])
+            protein_com = np.array(
+                [
+                    protein_df["x"].mean(),
+                    protein_df["y"].mean(),
+                    protein_df["z"].mean(),
+                ]
+            )
             # Direction from protein COM through ligand COG, extended outward
             direction = lig_cog - protein_com
             norm = np.linalg.norm(direction)
@@ -763,9 +788,7 @@ class QligFEP:
                             f"{str(0):10}{str(0):10}"
                             f"{parts[4]:10}{parts[5]:10}{parts[6]:10}"
                         )
-        raise ValueError(
-            f"Could not find VdW parameters for {atom_type} in {self.prm_file}"
-        )
+        raise ValueError(f"Could not find VdW parameters for {atom_type} in {self.prm_file}")
 
     def write_water_pdb(self, writedir):
         header = self.sphereradius + ".0 SPHERE\n"
@@ -1012,6 +1035,11 @@ class QligFEP:
             eq_lambda1, eq_lambda2 = "0.500", "0.500"
         else:  # start == "0.0" or "1"
             eq_lambda1, eq_lambda2 = "1.000", "0.000"
+
+        # if self.n_counter_ions > 0:
+        #     logger.info(
+        #         "Charged perturbation detected, doubling production steps to accommodate counter-water transformations."
+        #     )
 
         # Get configurations
         eq_configs = get_equilibration_configs(self.timestep, int(self.sphereradius))
